@@ -1,4 +1,4 @@
-# Urban_bumblebee_genomics
+# Urban_bumble_bee_genomics
 
 **Parallel genomic divergence to urban environments across cities and bumble bee species**
 
