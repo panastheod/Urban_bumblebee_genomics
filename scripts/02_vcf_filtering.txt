@@ -1,0 +1,183 @@
+############################################################
+# Script: 02_vcf_filtering.txt
+#
+# Purpose:
+#   Apply a series of VCF filtering steps to generate
+#   analysis-specific SNP datasets for:
+#     - General quality control
+#     - Genetic diversity analyses
+#     - Population structure and divergence
+#     - Selection scans
+#
+# Overview of filtering logic:
+#   1) Basic SNP-level quality filters (missingness, MAC, depth, quality)
+#   2) Identification and removal of low-quality individuals
+#   3) Strict filtering for diversity analyses
+#   4) Population-specific HWE filtering for structure/divergence
+#   5) Linkage disequilibrium pruning
+#   6) Relaxed filtering for selection scans
+#
+# Expected inputs:
+#   - Raw VCF from variant calling (bgzipped or uncompressed)
+#   - Population map file (sample <tab> population)
+#
+# Outputs:
+#   - Multiple filtered VCFs tailored to downstream analyses
+#
+# Notes:
+#   - All thresholds are explicitly documented below.
+#   - Filtering strategies differ by biological question.
+############################################################
+
+
+##############################
+# 1. Initial SNP-level quality filtering
+##############################
+
+# Retain SNPs called in at least 50% of individuals,
+# with a minimum minor allele count of 3 and QUAL ≥ 30
+vcftools \
+  --gzvcf ${RAW_VCF} \
+  --max-missing 0.5 \
+  --mac 3 \
+  --minQ 30 \
+  --recode --recode-INFO-all \
+  --out raw.g5mac3
+
+# Enforce a minimum per-site depth of 3
+vcftools \
+  --gzvcf raw.g5mac3.recode.vcf \
+  --minDP 3 \
+  --recode --recode-INFO-all \
+  --out raw.g5mac3dp3
+
+
+##############################
+# 2. Assess potential genotyping error (low depth)
+##############################
+
+# Download ErrorCount.sh once (script from dDocent repository)
+curl -L -O https://github.com/jpuritz/dDocent/raw/master/scripts/ErrorCount.sh
+chmod +x ErrorCount.sh
+
+# Estimate potential genotyping error rates due to low read depth
+./ErrorCount.sh raw.g5mac3dp3.recode.vcf > errorcount.txt
+
+# The output provides an approximate error range for low-depth genotypes
+# and is used as a diagnostic rather than a strict filtering step.
+
+
+##############################
+# 3. Identify and remove low-quality individuals
+##############################
+
+# Calculate pairwise relatedness between individuals
+vcftools --vcf raw.g5mac3dp3.recode.vcf --relatedness2
+
+# Calculate per-individual missingness
+vcftools --vcf raw.g5mac3dp3.recode.vcf --missing-indv
+
+# Identify individuals with >50% missing data
+mawk '$5 > 0.5' out.imiss | cut -f1 > lowDP.indv
+
+# Remove individuals with excessive missing data
+vcftools \
+  --vcf raw.g5mac3dp3.recode.vcf \
+  --remove lowDP.indv \
+  --recode --recode-INFO-all \
+  --out raw.g5mac3dplm
+
+
+##############################
+# 4. Strict filtering for genetic diversity analyses
+##############################
+
+# Generate a high-quality SNP set with no missing data
+vcftools \
+  --vcf raw.g5mac3dplm.recode.vcf \
+  --max-missing 1.0 \
+  --maf 0.05 \
+  --min-meanDP 5 \
+  --max-meanDP 60 \
+  --remove-indels \
+  --recode --recode-INFO-all \
+  --out DP5g1maf05Q30
+
+# This dataset is intended for:
+#   - Heterozygosity estimates
+#   - Genome-wide diversity summaries
+
+
+##############################
+# 5. Population-specific HWE filtering
+#    (for structure and divergence analyses)
+##############################
+
+# Download population-aware HWE filtering script
+curl -L -O https://github.com/jpuritz/dDocent/raw/master/scripts/filter_hwe_by_pop.pl
+chmod +x filter_hwe_by_pop.pl
+
+# Remove SNPs deviating from HWE in any population (p < 0.01)
+./filter_hwe_by_pop.pl \
+  -v DP5g1maf05Q30.recode.vcf \
+  -p ${POPMAP_FILE} \
+  -h 0.01 \
+  -c 0 \
+  -o DP5g1maf05Q30_HWE01
+
+
+##############################
+# 6. Linkage disequilibrium pruning
+##############################
+
+# Identify approximately independent SNPs
+plink2 \
+  --vcf DP5g1maf05Q30_HWE01.vcf \
+  --double-id \
+  --allow-extra-chr \
+  --set-missing-var-ids @:#:\$r:\$a \
+  --indep-pairwise 50 5 0.5 \
+  --out LDprune
+
+# Retain only LD-pruned SNPs and compute PCA
+plink2 \
+  --vcf DP5g1maf05Q30_HWE01.vcf \
+  --double-id \
+  --allow-extra-chr \
+  --set-missing-var-ids @:#:\$r:\$a \
+  --extract LDprune.prune.in \
+  --make-bed \
+  --pca \
+  --out DP5g1maf05Q30_HWE01_LDpruned
+
+# Convert LD-pruned dataset back to VCF format
+plink2 \
+  --bfile DP5g1maf05Q30_HWE01_LDpruned \
+  --recode vcf \
+  --double-id \
+  --allow-extra-chr \
+  --set-missing-var-ids @:#:\$r:\$a \
+  --out DP5g1maf05Q30_HWE01_LDpruned
+
+
+##############################
+# 7. Filtering for selection scans
+##############################
+
+# Generate a SNP dataset with relaxed missingness
+# suitable for selection and association analyses
+vcftools \
+  --vcf raw.g5mac3dplm.recode.vcf \
+  --max-missing 0.75 \
+  --maf 0.05 \
+  --min-meanDP 5 \
+  --max-meanDP 60 \
+  --remove-indels \
+  --recode --recode-INFO-all \
+  --out DP5g75maf05
+
+# This dataset was used for downstream analyses such as:
+#   - Selection scans
+#   - Environmental association analyses
+#   - Haplotype-based methods
+############################################################

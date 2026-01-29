@@ -1,0 +1,612 @@
+#############################################
+# PART 1 - Annotate outlier SNPs using SnpEff
+#############################################
+
+# PURPOSE:
+#   1) Build a SnpEff database for your reference genome + annotation
+#   2) Use that database to annotate variants in a VCF
+#
+# KEY REQUIREMENTS (SnpEff side):
+#   - A SnpEff config file (snpEff.config) that defines your genome name and paths.
+#   - A genome FASTA and gene annotation file placed where SnpEff expects them:
+#       data/<GENOME_NAME>/sequences.fa
+#       data/<GENOME_NAME>/genes.gff   (or genes.gtf)
+#   - The GENOME_NAME used in "build" must match the name used in "annotate".
+#
+# GOTCHA:
+#   Your script builds database "Bter" but annotates using database "Blap".
+#   Those must refer to a database that exists. If you intended to annotate the "Bter"
+#   genome you built, you should call snpEff with "Bter" (but I am NOT changing your code).
+
+#############################################
+# --- Step 1: Build the SnpEff database ---
+#############################################
+java -jar snpEff.jar build \
+    -gff3 \                # Tell SnpEff the gene annotation file is in GFF3 format
+    -v \                   # Verbose: print progress + logging to terminal
+    Bter \                 # Genome/database ID to build (must match snpEff.config + data folder name)
+    -noCheckCds \          # Skip CDS consistency checks (useful if CDS phases/lengths are messy)
+    -noCheckProtein        # Skip protein sequence checks (useful if translations are inconsistent)
+
+# OUTPUT (typical):
+#   - SnpEff builds binary/compiled annotations under:
+#       data/Bter/   (plus a snpEffectPredictor.bin)
+#   - Console output describing parsed genes/transcripts and warnings if present.
+
+#############################################
+# --- Step 2: Annotate variants in the VCF ---
+#############################################
+snpEff Blap \                                   # Run SnpEff using the pre-built database named "Blap"
+    /scratch/panas/BLclean/bam_last/RDA/RDA_1609205/isec/0003.vcf \  # Input VCF containing your candidate SNPs
+    > BL021025.ann.vcf                          # Output annotated VCF written via shell redirection
+
+# OUTPUT:
+#   - BL021025.ann.vcf: VCF with added INFO fields (including ANN=...), one or more annotations per variant.
+#
+# GOTCHAS:
+#   - If "Blap" is not built/available, SnpEff will error.
+#   - If your VCF chromosome names do not match annotation chromosome names, many variants get "intergenic" or no hits.
+#   - Multi-allelic variants produce multiple ANN records; your downstream R script handles this by splitting rows.
+
+###############################
+# Urban-associated SNPs summarised using a hierarchical priority scheme
+###############################
+# PURPOSE:
+#   Take SnpEff-annotated variants (stored in an Excel file),
+#   extract the functional effect term(s),
+#   and collapse multiple annotations per SNP to ONE "primary" annotation
+#   using a priority ranking (coding > splice > UTR > intron > ... > intergenic).
+#
+# INPUT:
+#   - "BLSNPannotation.xlsx"
+#     Must include columns CHROM, POS, REF, ALT and a column containing SnpEff ANN text (here "INFO").
+#
+# OUTPUT:
+#   - "Urban_associated_SNPs_prioritised_function.xlsx" (1078 rows expected)
+
+library(readxl)
+library(dplyr)
+library(stringr)
+library(tidyr)
+
+# Read the SNP annotation spreadsheet (exported/assembled from your annotated VCF)
+df <- read_excel("BLSNPannotation.xlsx")
+
+# Column containing the SnpEff ANN field text
+# NOTE: You set ann_col <- "INFO". This assumes df$INFO contains the ANN string(s),
+# e.g. something like: "ANN=allele|effect|impact|gene|..."
+ann_col <- "INFO"   # change if needed
+
+# Create a UNIQUE SNP ID:
+# This uniquely identifies a variant record by CHROM, position, reference allele, and alternate allele.
+# Useful because the same POS can appear with different ALT alleles.
+df <- df %>%
+  mutate(SNP_ID = paste(CHROM, POS, REF, ALT, sep = ":"))
+
+# Split multiple annotations:
+# Many variants have multiple ANN entries (e.g., multiple transcripts).
+# separate_rows() duplicates the row once per comma-separated annotation entry.
+df_long <- df %>%
+  separate_rows(.data[[ann_col]], sep = ",") %>%
+  # Extract the effect term from the ANN string.
+  # This regex extracts the token between the first two pipes: "|EFFECT|"
+  # NOTE: This assumes your INFO cell is already in ANN-like pipe-delimited format.
+  mutate(effect = str_extract(.data[[ann_col]], "(?<=\\|)[^|]+"))
+
+# Assign priority ranks:
+# Lower number = higher priority (“more functionally important” in your scheme).
+# Anything unrecognized gets priority 99 and will sink to the bottom.
+df_long <- df_long %>%
+  mutate(priority = case_when(
+    effect %in% c("missense_variant", "synonymous_variant") ~ 1,  # coding changes (incl. synonymous)
+    effect == "splice_region_variant" ~ 2,                        # splice vicinity
+    effect %in% c("5_prime_UTR_variant", "3_prime_UTR_variant") ~ 3,
+    effect == "intron_variant" ~ 4,
+    effect %in% c("non_coding_transcript_variant",
+                  "non_coding_transcript_exon_variant",
+                  "intragenic_variant") ~ 5,
+    effect == "upstream_gene_variant" ~ 6,
+    effect == "downstream_gene_variant" ~ 7,
+    effect == "intergenic_region" ~ 8,
+    TRUE ~ 99
+  ))
+
+# Collapse to ONE annotation per SNP:
+# For each SNP_ID, keep the *single* row with the smallest priority value.
+# with_ties=FALSE forces only one row even if there are multiple equally-ranked transcript hits.
+df_primary <- df_long %>%
+  group_by(SNP_ID) %>%
+  slice_min(priority, with_ties = FALSE) %>%
+  ungroup()
+
+# Map priority to “human-readable” categories used in plots/tables
+df_primary <- df_primary %>%
+  mutate(category = case_when(
+    priority == 1 ~ "Exonic (protein-coding)",
+    priority == 2 ~ "Splice-region",
+    priority == 3 ~ "UTR",
+    priority == 4 ~ "Intronic",
+    priority == 5 ~ "Transcript-associated (non-coding)",
+    priority == 6 ~ "Upstream",
+    priority == 7 ~ "Downstream",
+    priority == 8 ~ "Intergenic"
+  ))
+
+# Summarise category counts:
+# This table should sum to the number of unique SNPs after collapsing (expected 1078).
+final_counts <- df_primary %>%
+  count(category) %>%
+  mutate(percent = 100 * n / sum(n))
+
+print(final_counts)
+
+# Sanity check: number of unique SNPs after collapsing to primary annotation
+nrow(df_primary)   # <-- should be exactly 1078
+
+library(writexl)
+
+# Select and organise columns for output table
+snp_annotation_out <- df_primary %>%
+  select(
+    SNP_ID,
+    CHROM,
+    POS,
+    REF,
+    ALT,
+    effect,
+    category
+  )
+
+# Write the prioritised annotation table to Excel
+write_xlsx(
+  snp_annotation_out,
+  "Urban_associated_SNPs_prioritised_function.xlsx"
+)
+
+# Sanity checks:
+nrow(snp_annotation_out)                   # should be 1078
+length(unique(snp_annotation_out$SNP_ID))  # should also be 1078
+
+#######################################
+# PART 2 - topGO enrichment analysis
+#######################################
+# PURPOSE:
+#   Run Gene Ontology enrichment (here: Cellular Component, ontology = "CC")
+#   for a list of “candidate genes” (ids) against a background gene-to-GO mapping.
+#
+# INPUTS:
+#   - "BLallGenomedataset.map" : mapping of GeneID -> GO terms (topGO format)
+#   - "BL_RDALMMxpnsl.txt"     : your candidate gene IDs (one per line)
+#
+# OUTPUT:
+#   - "BL_RDALMMXPNSL_CC.csv" : top 100 enriched terms (elim + Fisher)
+#
+# GOTCHAS:
+#   - `ids` must match the gene IDs used in geneID2GO exactly, otherwise they are "missing_genes".
+#   - nodeSize=5 removes very small GO terms (reduces noise / multiple-testing burden).
+#   - "elim" algorithm downweights inheritance effects in GO graph (more conservative).
+
+library(topGO)
+
+# Read GeneID -> GO mappings (expects a "gene2go" style mapping file)
+geneID2GO <- readMappings("BLallGenomedataset.map")
+geneID2GO                 # inspect
+str(head(geneID2GO))       # structure check
+
+# Extract the background gene universe (all genes with GO annotations)
+geneNames <- names(geneID2GO)
+head(geneNames)
+
+# Read candidate genes (one ID per line)
+ids <- readLines("BL_RDALMMxpnsl.txt")
+ids
+
+# Create a binary factor indicating whether each gene is a candidate (1) or background (0)
+geneList <- factor(as.integer(geneNames %in% ids))
+names(geneList) <- geneNames
+str(geneList)
+table(geneList)
+
+# Identify candidate IDs not found in the mapping (helps debug ID mismatches)
+missing_genes <- ids[!ids %in% geneNames]
+print(missing_genes)
+
+# Build topGO object:
+# - ontology = "CC" (Cellular Component). You can also use "BP" or "MF".
+GOdata <- new("topGOdata",
+              description = "GO analysis BLCC",
+              ontology = "CC",
+              allGenes = geneList,
+              annot = annFUN.gene2GO,
+              nodeSize = 5,
+              gene2GO = geneID2GO)
+
+# Run Fisher test using the "elim" algorithm
+resultFisher <- runTest(GOdata, algorithm = "elim", statistic = "fisher")
+resultFisher
+
+# Format top terms into a table
+resultTable <- GenTable(GOdata,
+                        elimFisher = resultFisher,
+                        orderBy = "elimFisher",
+                        topNodes = 100,
+                        numChar = 1000)
+
+print(resultTable)
+
+# Save enrichment results
+write.csv(resultTable, file = "BL_RDALMMXPNSL_CC.csv", row.names = FALSE)
+
+##### GO plot section (bar plot)
+# PURPOSE:
+#   Plot GO enrichment summary (assumes you already created a data.frame called `Dataset`
+#   with columns like: Term, Enrichment, Function)
+#
+# NOTE:
+#   This block uses ggplot(Dataset, ...) but Dataset is not created in the snippet shown.
+#   It will error unless Dataset exists in your environment.
+
+p <- ggplot(Dataset, aes(Term, Enrichment, fill = Function)) +
+  geom_col(position = position_dodge(width = 0.8)) +
+  scale_y_continuous(limits = c(0, 27)) +
+  coord_flip() +
+  facet_wrap(~Function, scales = "free_y", ncol = 1) +
+  theme_minimal(base_size = 14) +  # base font size for publication-like readability
+  theme(
+    axis.text = element_text(size = 14),
+    axis.title = element_text(size = 14),
+    strip.text = element_text(size = 14),
+    legend.text = element_text(size = 14),
+    legend.title = element_text(size = 14)
+  )
+
+# Save plot to PDF
+ggsave(
+  "GO_enrichment_BPASClapter.pdf",
+  plot = p,
+  width = 12.5,
+  height = 7,
+  units = "in",
+  dpi = 600
+)
+
+## ============================================================
+## PART 3 - Functional convergence across species (GO semantic similarity)
+## Pairwise GO universes (recommended)
+## Wang semantic similarity + BMA + permutation test
+##
+## GOAL:
+##   Compare whether different species show *functional convergence* by asking:
+##   “Are the enriched GO terms in species A semantically similar to those in species B
+##    more than expected by chance?”
+##
+## APPROACH:
+##   - Build a GO “universe” shared between each pair of species (per ontology BP/MF/CC)
+##   - Compute semantic similarity using Wang measure (graph-based) + BMA combine rule
+##   - Generate a null distribution by permuting GO terms from the shared universe
+##   - Report observed similarity + permutation p-values
+## ============================================================
+
+## ---- 0) Packages ----
+suppressPackageStartupMessages({
+  library(topGO)        # readMappings(): reads topGO-style gene->GO mapping
+  library(GOSemSim)     # godata(), mgoSim(): semantic similarity
+  library(GO.db)        # GO term objects + graph structure
+  library(AnnotationDbi)# Ontology() extractor for GOTERM objects
+})
+
+## ---- 1) Helper functions ----
+
+# Read topGO mapping file: gene -> GO terms
+# INPUT:
+#   map_path: path to a topGO mapping file (e.g., output of annFUN.gene2GO style)
+# OUTPUT:
+#   named list: gene_id -> character vector of GO IDs
+read_go_map <- function(map_path) {
+  m <- readMappings(file = map_path)   # returns list; elements often already character-like
+  m <- lapply(m, as.character)         # ensure terms are character strings
+  return(m)
+}
+
+# Extract all unique GO terms from gene2GO list
+# PURPOSE:
+#   Build the *species GO universe* = all GO terms annotated anywhere in that species.
+# NOTE:
+#   This includes BP/MF/CC mixed; you filter later per ontology.
+all_go_terms <- function(gene2go) {
+  x <- unique(unlist(gene2go, use.names = FALSE))
+  x <- x[!is.na(x)]
+  x <- trimws(x)
+  x <- x[nzchar(x)]
+  unique(x)
+}
+
+# Filter GO terms to those present in GO.db and optionally a given ontology
+# PURPOSE:
+#   Clean term lists to avoid:
+#   - invalid IDs
+#   - whitespace/empty values
+#   - terms missing from GO.db
+#   - terms outside the requested ontology (BP/MF/CC)
+filter_go_terms <- function(go_vec, ont = c("BP", "MF", "CC", "ALL")) {
+  ont <- match.arg(ont)
+  
+  go_vec <- unique(go_vec)
+  go_vec <- go_vec[!is.na(go_vec)]
+  go_vec <- trimws(go_vec)
+  go_vec <- go_vec[nzchar(go_vec)]
+  
+  # Keep only GO IDs that exist in GO.db
+  # keys(GO.db, keytype="GOID") returns the valid GO IDs in the database
+  go_vec <- go_vec[go_vec %in% keys(GO.db, keytype = "GOID")]
+  
+  # Filter by ontology if requested
+  if (ont != "ALL") {
+    keep <- vapply(go_vec, function(id) {
+      term <- GOTERM[[id]]           # retrieves a Term object for this GO ID
+      if (is.null(term)) return(FALSE)
+      Ontology(term) == ont          # BP/MF/CC classification from GO.db
+    }, logical(1))
+    go_vec <- go_vec[keep]
+  }
+  unique(go_vec)
+}
+
+# Build a pairwise shared GO universe (terms present in BOTH species, per ontology)
+# PURPOSE:
+#   Avoid inflating similarity because one species has lots of terms the other can’t draw from.
+#   Universe U_ont = intersection of “all possible GO terms” in each species for that ontology.
+make_pairwise_universe <- function(GO_allX, GO_allY, ont) {
+  intersect(
+    filter_go_terms(GO_allX, ont = ont),
+    filter_go_terms(GO_allY, ont = ont)
+  )
+}
+
+# Pairwise semantic convergence for BP/MF/CC + combined mean score
+# INPUTS:
+#   GO_A, GO_B     : enriched GO term lists (vectors of GO IDs) for two species
+#   GO_allA/B      : full GO universes for those species (from gene2GO map)
+# PARAMETERS:
+#   nperm          : permutations for null distribution
+#   min_terms      : minimum terms required per ontology to compute similarity
+# OUTPUT:
+#   observed similarity per ontology, combined mean similarity, p-values.
+pairwise_semantic_convergence <- function(GO_A, GO_B, GO_allA, GO_allB,
+                                          nperm = 10000, seed = 123,
+                                          min_terms = 2, verbose = TRUE) {
+  
+  onts <- c("BP", "MF", "CC")
+  
+  obs_list <- list()   # observed similarity per ontology
+  perm_list <- list()  # permutation distribution per ontology
+  meta <- data.frame(ontology = character(), nA = integer(), nB = integer(), universe = integer())
+  
+  for (ont in onts) {
+    # Shared universe for this ontology between species A and B
+    U_ont <- make_pairwise_universe(GO_allA, GO_allB, ont)
+    
+    # Restrict enriched term lists to:
+    # - valid GO IDs
+    # - correct ontology
+    # - present in shared universe
+    A_ont <- intersect(filter_go_terms(GO_A, ont = ont), U_ont)
+    B_ont <- intersect(filter_go_terms(GO_B, ont = ont), U_ont)
+    
+    # Track how many terms survive filtering
+    meta <- rbind(meta, data.frame(ontology = ont, nA = length(A_ont), nB = length(B_ont), universe = length(U_ont)))
+    
+    # Skip weak ontologies:
+    # - too few enriched terms after filtering
+    # - too small a universe to sample from
+    if (length(A_ont) < min_terms || length(B_ont) < min_terms || length(U_ont) < (min_terms * 10)) {
+      if (verbose) message(sprintf("Skipping %s (nA=%d, nB=%d, |U|=%d)", ont, length(A_ont), length(B_ont), length(U_ont)))
+      next
+    }
+    
+    # godata() builds the GO graph structure used for semantic similarity.
+    # computeIC=FALSE because Wang is graph-based and does not require information content.
+    godata_obj <- godata(ont = ont, computeIC = FALSE)
+    
+    # Observed similarity:
+    # mgoSim compares two sets of GO terms.
+    # measure="Wang" uses GO graph topology.
+    # combine="BMA" = Best Match Average (common for term-set similarity).
+    obs <- mgoSim(A_ont, B_ont, semData = godata_obj, measure = "Wang", combine = "BMA")
+    
+    # Permutation distribution:
+    # sample random term sets of identical sizes from the shared universe U_ont
+    set.seed(seed)
+    perm <- numeric(nperm)
+    for (i in seq_len(nperm)) {
+      randA <- sample(U_ont, size = length(A_ont), replace = FALSE)
+      randB <- sample(U_ont, size = length(B_ont), replace = FALSE)
+      perm[i] <- mgoSim(randA, randB, semData = godata_obj, measure = "Wang", combine = "BMA")
+    }
+    
+    obs_list[[ont]] <- obs
+    perm_list[[ont]] <- perm
+  }
+  
+  # If nothing survived (e.g. your lists are tiny or filtered out), stop with guidance.
+  if (length(obs_list) == 0) {
+    stop("No ontology had enough GO terms after filtering. Check your GO term lists or mapping files.")
+  }
+  
+  # Combine across ontologies:
+  # - obs_combined = mean observed similarity across all ontologies used
+  # - perm_combined = mean permuted similarity across those same ontologies, per iteration
+  obs_vec <- unlist(obs_list)
+  perm_mat <- do.call(cbind, perm_list)
+  
+  obs_combined <- mean(obs_vec)
+  perm_combined <- rowMeans(perm_mat)
+  
+  # Empirical one-sided p-value:
+  # proportion of permuted similarities >= observed
+  p_combined <- mean(perm_combined >= obs_combined)
+  
+  # Ontology-specific p-values as well
+  p_by_ont <- vapply(names(obs_list), function(ont) {
+    mean(perm_list[[ont]] >= obs_list[[ont]])
+  }, numeric(1))
+  
+  list(
+    meta = meta,                               # counts after filtering per ontology
+    used_ontologies = names(obs_list),          # which of BP/MF/CC were used
+    observed_by_ontology = obs_vec,             # observed similarity per ontology
+    p_by_ontology = p_by_ont,                   # permutation p per ontology
+    observed_combined = obs_combined,           # mean across used ontologies
+    p_combined = p_combined,                   # permutation p for combined mean
+    perm_combined = perm_combined,             # null distribution of combined mean
+    perm_by_ontology = perm_list               # null distributions per ontology
+  )
+}
+
+## ============================================================
+## 2) INPUT FILES (edit these paths)
+## ============================================================
+
+# Map files: gene -> GO terms, one per species.
+# These define the “background GO universe” of each species.
+map_BL <- "C:/Users/panat/Desktop/Desktop1/ExtractionBlap2021/2024/Annotation/fiverr/BLallGenomedataset.map"
+map_BP <- "C:/Users/panat/Desktop/Desktop1/Extractions Bpasc2021/2024/annotation/merged_GO_terms.map"
+map_BT <- "C:/Users/panat/Desktop/Desktop1/ExtractionsBterrestris2021/2024/annotation/merged_GO_terms.map"
+
+# Read mappings into lists:
+# geneID2GO_* : list(GENE -> c(GO IDs...))
+geneID2GO_BL <- read_go_map(map_BL)
+geneID2GO_BP <- read_go_map(map_BP)
+geneID2GO_BT <- read_go_map(map_BT)
+
+# GO universes per species (raw, mixed ontologies)
+GO_allBL <- all_go_terms(geneID2GO_BL)
+GO_allBP <- all_go_terms(geneID2GO_BP)
+GO_allBT <- all_go_terms(geneID2GO_BT)
+
+## ============================================================
+## 3) INPUT GO LISTS (replace with your enriched GO term vectors)
+## ============================================================
+
+# These should be the enriched GO terms you want to compare across species.
+# They can be mixed BP/MF/CC; the function splits by ontology internally.
+GO_BP_test <- c("GO:0050806","GO:0048167")  # replace with full BPasc list
+GO_BT_test <- c("GO:0070593","GO:0007156")  # replace with full Bterr list
+GO_BL_test <- c("GO:0033540""GO:0016137")   # BUG: missing comma here
+
+
+
+overall_convergence_from_pairwise <- function(
+    GO_BL, GO_BT, GO_BP,
+    GO_allBL, GO_allBT, GO_allBP,
+    nperm = 1000, seed = 123, min_terms = 2, verbose = TRUE
+) {
+  onts <- c("BP", "MF", "CC")
+  
+  # helper: compute combined pairwise score for one ontology using pairwise universe
+  pair_score_one_ont <- function(A, B, U, ont) {
+    A <- intersect(filter_go_terms(A, ont = ont), U)
+    B <- intersect(filter_go_terms(B, ont = ont), U)
+    if (length(A) < min_terms || length(B) < min_terms || length(U) < (min_terms * 10)) return(NA_real_)
+    god <- godata(ont = ont, computeIC = FALSE)
+    mgoSim(A, B, semData = god, measure = "Wang", combine = "BMA")
+  }
+  
+  # compute observed pairwise scores per ontology, then average across available ontologies
+  obs_pairwise <- function(A, B, allA, allB, label) {
+    scores <- c()
+    for (ont in onts) {
+      U <- make_pairwise_universe(allA, allB, ont)
+      s <- pair_score_one_ont(A, B, U, ont)
+      if (!is.na(s)) scores <- c(scores, s)
+    }
+    if (length(scores) == 0) {
+      if (verbose) message("No usable ontologies for: ", label)
+      return(NA_real_)
+    }
+    mean(scores)
+  }
+  
+  # Observed pairwise combined scores
+  S_BL_BT <- obs_pairwise(GO_BL, GO_BT, GO_allBL, GO_allBT, "BL-BT")
+  S_BL_BP <- obs_pairwise(GO_BL, GO_BP, GO_allBL, GO_allBP, "BL-BP")
+  S_BT_BP <- obs_pairwise(GO_BT, GO_BP, GO_allBT, GO_allBP, "BT-BP")
+  
+  if (any(is.na(c(S_BL_BT, S_BL_BP, S_BT_BP)))) {
+    stop("At least one pair has no usable ontologies after filtering. Check term lists/universes.")
+  }
+  
+  S_overall_obs <- mean(c(S_BL_BT, S_BL_BP, S_BT_BP))
+  
+  # Permutation null for the overall statistic
+  set.seed(seed)
+  perm_overall <- numeric(nperm)
+  
+  # Precompute pairwise universes per ontology (saves time)
+  U_BL_BT <- lapply(onts, \(ont) make_pairwise_universe(GO_allBL, GO_allBT, ont)); names(U_BL_BT) <- onts
+  U_BL_BP <- lapply(onts, \(ont) make_pairwise_universe(GO_allBL, GO_allBP, ont)); names(U_BL_BP) <- onts
+  U_BT_BP <- lapply(onts, \(ont) make_pairwise_universe(GO_allBT, GO_allBP, ont)); names(U_BT_BP) <- onts
+  
+  # Precompute observed sizes per ontology per species (so permutations match sizes)
+  sizes <- function(GO_set, U_list, allA, allB, ont) {
+    # size within universe for that ontology
+    length(intersect(filter_go_terms(GO_set, ont = ont), U_list[[ont]]))
+  }
+  
+  for (i in seq_len(nperm)) {
+    # For each ontology, sample random GO sets of the same sizes from each relevant universe.
+    # Then compute pairwise similarity and average across ontologies that are usable.
+    
+    pair_perm_score <- function(A, B, U_list, allA, allB) {
+      scores <- c()
+      for (ont in onts) {
+        U <- U_list[[ont]]
+        if (length(U) < (min_terms * 10)) next
+        
+        nA <- length(intersect(filter_go_terms(A, ont = ont), U))
+        nB <- length(intersect(filter_go_terms(B, ont = ont), U))
+        
+        if (nA < min_terms || nB < min_terms) next
+        
+        randA <- sample(U, size = nA, replace = FALSE)
+        randB <- sample(U, size = nB, replace = FALSE)
+        
+        god <- godata(ont = ont, computeIC = FALSE)
+        scores <- c(scores, mgoSim(randA, randB, semData = god, measure = "Wang", combine = "BMA"))
+      }
+      mean(scores)
+    }
+    
+    p1 <- pair_perm_score(GO_BL, GO_BT, U_BL_BT, GO_allBL, GO_allBT)
+    p2 <- pair_perm_score(GO_BL, GO_BP, U_BL_BP, GO_allBL, GO_allBP)
+    p3 <- pair_perm_score(GO_BT, GO_BP, U_BT_BP, GO_allBT, GO_allBP)
+    
+    perm_overall[i] <- mean(c(p1, p2, p3))
+  }
+  
+  p_overall <- mean(perm_overall >= S_overall_obs)
+  
+  list(
+    observed_pairwise = c(BL_BT = S_BL_BT, BL_BP = S_BL_BP, BT_BP = S_BT_BP),
+    observed_overall = S_overall_obs,
+    p_overall = p_overall,
+    perm_overall = perm_overall
+  )
+}
+
+
+res_overall <- overall_convergence_from_pairwise(
+  GO_BL = GO_BL_test,
+  GO_BT = GO_BT_test,
+  GO_BP = GO_BP_test,
+  GO_allBL = GO_allBL,
+  GO_allBT = GO_allBT,
+  GO_allBP = GO_allBP,
+  nperm = 1000,
+  seed = 123,
+  min_terms = 2
+)
+
+res_overall$observed_pairwise
+res_overall$observed_overall
+res_overall$p_overall

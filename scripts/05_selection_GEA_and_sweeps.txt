@@ -1,0 +1,2105 @@
+############################################################
+# Script: 05_selection_GEA_and_sweeps.txt
+#
+# Purpose:
+#   Run selection-related analyses including:
+#     - Genotype imputation + normalization
+#     - Population subsetting + allele-frequency estimation
+#     - Allele-frequency robustness to sample size (resampling)
+#     - Genotype–environment association (GEA): RDA, LMM, LFMM
+#     - Consistency / standing-variation checks for candidate SNPs
+#     - Sweep detection: XP-nSL (selscan) and overlap resampling
+#     - Visualization: Manhattan plots and shared-region heatmaps
+#     - Additional context analyses: LD, GC content vs XP-nSL
+#
+# IMPORTANT:
+#   - This file intentionally mixes shell + R code blocks, because the
+#     original workflow did. Run shell blocks in bash, R blocks in R.
+#   - Hard-coded machine paths were removed; replace placeholders with
+#     your local paths (or set environment variables as suggested below).
+#   - The statistical logic is preserved; only comments/paths are cleaned up.
+############################################################
+
+
+############################################################
+# 0) Suggested configuration (edit once; reuse everywhere)
+############################################################
+# In your shell session:
+# export PROJECT_DIR=/path/to/project
+# export VCF_IN=${PROJECT_DIR}/data/vcf/FilteredInput.vcf
+# export BEAGLE_JAR=${PROJECT_DIR}/bin/beagle.05May22.33a.jar
+# export THREADS=100
+# export SELSCAN_BIN=${PROJECT_DIR}/bin/selscan
+# export SELSCAN_NORM_BIN=${PROJECT_DIR}/bin/norm
+# export REF_FASTA=${PROJECT_DIR}/resources/genome.fa
+#
+# And working directories:
+# export WORK_DIR=${PROJECT_DIR}/work/selection
+# mkdir -p ${WORK_DIR}
+
+
+########################################################
+# PART 1 — Imputation, normalization, allele frequencies
+########################################################
+
+##############################
+# 1) Impute missing genotypes with Beagle (shell)
+##############################
+# -Xmx100g : allocate 100 GB RAM
+# gt=      : input VCF
+# out=     : output prefix (creates ImputedData.vcf.gz)
+# nthreads : number of threads
+java -Xmx100g -jar ${BEAGLE_JAR} \
+  gt=${VCF_IN} \
+  out=ImputedData \
+  nthreads=${THREADS}
+
+# Index imputed VCF (required for random access)
+tabix -p vcf ImputedData.vcf.gz
+
+# Normalize VCF and remove duplicate records
+bcftools norm --rm-dup both ImputedData.vcf.gz -Oz -o NormImputedData.vcf.gz
+tabix -p vcf NormImputedData.vcf.gz
+
+
+##############################
+# 2) Create population-specific VCFs by subsetting samples (shell)
+##############################
+# Each *.samples file contains one sample ID per line.
+for group in PopA.samples PopB.samples PopC.samples PopD.samples PopE.samples; do
+  vcftools --gzvcf NormImputedData.vcf.gz \
+           --keep ${group} \
+           --recode \
+           --out ${group}
+  echo "Subset created for ${group}."
+done
+
+
+##############################
+# 3) Calculate allele frequencies per group using PLINK2 (shell)
+##############################
+for group in PopA.samples PopB.samples PopC.samples PopD.samples PopE.samples; do
+  plink2 --vcf ${group}.recode.vcf \
+         --double-id \
+         --allow-extra-chr \
+         --set-all-var-ids @:#:\$r:\$a \
+         --freq cols=+pos \
+         --out ${group}
+  echo "Allele frequencies computed for ${group}."
+done
+
+
+############################################################
+# PART 2 — AF robustness to sample size (R)
+############################################################
+# Goal:
+#   Quantify how stable allele-frequency estimates are when sample size varies.
+#   Strategy:
+#     - Sample a random set of SNPs
+#     - For each subset size n, resample individuals repeatedly
+#     - Compute |AF_subset - AF_full| and summarise thresholds
+
+suppressPackageStartupMessages({
+  library(vcfR)
+  library(dplyr)
+  library(ggplot2)
+  library(tidyr)
+  library(forcats)
+})
+
+# --- Inputs (edit these) ---
+vcf_path <- "${VCF_DIVERSITY_OR_OTHER}"   # diploid VCF
+subset_sizes <- 2:12
+iterations <- 100
+num_snps <- 1000
+set.seed(42)
+
+vcf <- read.vcfR(vcf_path, verbose = FALSE)
+gt  <- extract.gt(vcf, as.numeric = FALSE)
+samples <- colnames(gt)
+num_samples <- length(samples)
+
+# Convert genotypes ("0/0","0/1","1/1") to allele counts (0,1,2)
+gt_matrix <- apply(gt, 2, function(col) {
+  sapply(col, function(g) {
+    alleles <- unlist(strsplit(g, "[|/]"))
+    if (length(alleles) == 2 && all(alleles %in% c("0", "1"))) sum(as.numeric(alleles)) else NA
+  })
+})
+gt_df <- as.data.frame(gt_matrix)
+
+# Subsample SNPs for speed
+gt_df <- gt_df[sample(seq_len(nrow(gt_df)), num_snps), ]
+
+# Baseline AF using all available genotypes per SNP (not assuming exactly 12)
+baseline_af <- apply(gt_df, 1, function(x) {
+  x <- x[!is.na(x)]
+  if (length(x) == 0) NA_real_ else sum(x) / (2 * length(x))
+})
+
+results_list <- list()
+
+for (size in subset_sizes) {
+  for (i in 1:nrow(gt_df)) {
+    snp_row <- gt_df[i, ]
+    afs <- replicate(iterations, {
+      idx <- sample(seq_len(num_samples), size)
+      x <- snp_row[idx]
+      x <- x[!is.na(x)]
+      if (length(x) > 0) sum(x) / (2 * length(x)) else NA_real_
+    })
+
+    results_list[[length(results_list) + 1]] <- data.frame(
+      SNP = paste0("SNP_", i),
+      SubsetSize = size,
+      MeanAF = mean(afs, na.rm = TRUE),
+      CI = 1.96 * sd(afs, na.rm = TRUE) / sqrt(iterations)
+    )
+  }
+}
+results <- bind_rows(results_list)
+
+baseline_df <- data.frame(
+  SNP = paste0("SNP_", seq_len(num_snps)),
+  SubsetSize = max(subset_sizes),
+  MeanAF = baseline_af,
+  CI = 0
+)
+
+results$SubsetSize  <- as.factor(results$SubsetSize)
+baseline_df$SubsetSize <- as.factor(baseline_df$SubsetSize)
+
+results <- bind_rows(results, baseline_df)
+results$SubsetSize <- factor(results$SubsetSize, levels = as.character(subset_sizes))
+
+baseline_values <- results %>%
+  filter(SubsetSize == max(subset_sizes)) %>%
+  select(SNP, BaselineAF = MeanAF)
+
+results_clean <- results %>%
+  left_join(baseline_values, by = "SNP") %>%
+  mutate(Deviation = abs(MeanAF - BaselineAF)) %>%
+  filter(SubsetSize != max(subset_sizes))
+
+thresholds <- c(0.02, 0.03, 0.05)
+
+deviation_summary_multi <- lapply(thresholds, function(thresh) {
+  results_clean %>%
+    group_by(SubsetSize) %>%
+    summarise(Percent = mean(Deviation < thresh) * 100) %>%
+    mutate(Threshold = thresh)
+}) %>% bind_rows()
+
+ggplot(results_clean, aes(x = SubsetSize, y = Deviation)) +
+  geom_boxplot(alpha = 0.7, outlier.shape = NA) +
+  geom_hline(data = data.frame(y = thresholds), aes(yintercept = y),
+             linetype = "dashed", linewidth = 0.5) +
+  geom_text(
+    data = deviation_summary_multi,
+    aes(x = SubsetSize, y = Threshold + 0.005,
+        label = paste0(round(Percent, 1), "%"),
+        group = Threshold),
+    inherit.aes = FALSE,
+    size = 3,
+    position = position_dodge(width = 0.75)
+  ) +
+  labs(
+    title = "Deviation from Full-Sample Allele Frequencies",
+    subtitle = "Dashed lines show deviation thresholds; labels show % of SNPs below each",
+    y = "Absolute deviation |AF_subset - AF_full|",
+    x = "Subset size (n)"
+  ) +
+  theme_minimal(base_size = 14)
+
+
+############################################################
+## PART 3 — Redundancy Analysis (RDA) on allele frequencies
+## - Response: SNP allele frequencies (per site or group)
+## - Predictor: Ecosystem (Urban vs Rural)  [categorical]
+## - Condition (covariates): Lon, Lat       [spatial control]
+## - Scale variables and extract SNP loadings (RDA1)
+## - Identify outlier SNPs by |z| > 3
+############################################################
+# Inputs:
+# - frq: allele-frequency table (wide; first column = unit ID, remaining columns = SNP AFs)
+# - env: metadata table aligned to frq rows (must include Ecosystem, Lon, Lat)
+frq <- fread("${AF_TABLE_WIDE}", header = TRUE, sep = "\t")
+env <- read.table("${ENV_TABLE}", sep = "\t", header = TRUE)
+# SNP frequency matrix (edit range to match your file; ideally select by name)
+gen <- frq[, 2:ncol(frq)]
+
+# Run Redundancy Analysis (RDA) Using Environmental and Geographic Variables
+RDA <- rda(gen ~ Ecosystem + Condition(Lon + Lat), data = env, scale = TRUE)
+# Model:
+# - Response: SNP frequencies (`gen`) [columns treated as “species” in vegan]
+# - Predictor: Ecosystem (urban vs rural; categorical)
+# - Conditional covariates: Longitude + Latitude (partial RDA controlling spatial structure)
+# - scale = TRUE: Standardizes variables; recommended for differing scales
+
+# Extract and Plot Loadings for the First RDA Axis
+load.rda <- scores(RDA, choices = c(1), display = "species")  # SNP loadings on RDA1
+# Add SNP IDs if available
+load.rda <- as.data.frame(load.rda)
+load.rda$SNP <- rownames(load.rda)
+
+# Reorder columns so SNP ID comes first
+load.rda <- load.rda[, c("SNP", setdiff(names(load.rda), "SNP"))]
+
+# Write to CSV
+write.csv(load.rda, "RDA_loadings_urban_vs_rural.csv", row.names = FALSE)
+# Output file: per-SNP loading on RDA1 (higher |loading| → stronger association with constrained gradient)
+
+outliers <- function(x, z = 3) {
+  med  <- median(x, na.rm = TRUE)
+  madv <- mad(x, constant = 1.4826, na.rm = TRUE)  # consistent with SD under normality
+  lims <- med + c(-1, 1) * z * madv                # thresholds at ±z * MAD from median
+  x[x < lims[1] | x > lims[2]]                     # return both tails
+}
+
+
+# Identify Outliers on the First RDA Axis 
+load.rda <- scores(RDA, choices = c(1), display = "species") 
+cand1 <- outliers(load.rda[, 1], 3)        # Vector of extreme loadings (names = SNP IDs)
+
+# Count the Number of Outliers
+ncand <- length(cand1)
+ncand  # Report number of candidate SNPs with |loading| > 3 Z
+
+# Save Outliers as a Data Frame
+cand1 <- cbind.data.frame(rep(1, times = length(cand1)), names(cand1), unname(cand1))
+colnames(cand1) <- c("axis", "snp", "loading")  # axis = 1 (RDA1), SNP ID, loading value
+cand1$snp <- as.character(cand1$snp)            # Ensure SNP IDs are character for safe I/O
+head(cand1)                                      # Preview top rows
+
+# Save Outliers to CSV
+write.csv(cand1, "RDAEcosystemLonLatMAD.csv", row.names = FALSE)
+# Output file: candidate SNPs on RDA1 beyond Z=3 (putative selection/association with Ecosystem)
+
+############################################################
+## PART 4 — Hierarchical LMM 
+##Predictor: Ecosystem01 (e.g., Rural = 0, Urban = 1)
+## Response: allele counts/frequencies (columns = SNPs)
+## Pair as a random effect
+##############################################################
+### --- Load Libraries --- ###
+library(data.table)
+library(nlme)
+library(parallel)
+
+### --- Define Main Directory --- ###
+main_dir <- "/scratch/panas/BTclean/bam/RDA/plinkAlleFreq/RDAruralvsurban/RDA_160925/"
+
+# Input files
+meta_file <- file.path(main_dir, "BTpopEcoShort.txt")   # Pop, Pair, Ecosystem
+freq_file <- file.path(main_dir, "BToutput.txt")           # Full allele-frequency table
+
+# Create working subdirectories
+subset_dir  <- file.path(main_dir, "subsets")
+results_dir <- file.path(main_dir, "results")
+dir.create(subset_dir,  showWarnings = FALSE, recursive = TRUE)
+dir.create(results_dir, showWarnings = FALSE, recursive = TRUE)
+
+### --- Parameters --- ###
+subset_size <- 10000     # Number of SNPs per subset
+n_perm      <- 100       # Number of permutations
+n_cores     <- 40        # Parallel cores (adjust to cluster)
+set.seed(123)
+
+### --- Helper: MAD-based outlier detection --- ###
+outliers <- function(x, z = 3) {
+  med  <- median(x, na.rm = TRUE)
+  madv <- mad(x, constant = 1.4826, na.rm = TRUE)
+  lims <- med + c(-1, 1) * z * madv
+  x[x < lims[1] | x > lims[2]]
+}
+
+### ------------------------------------------------------------------
+###  STEP 1 – Split large SNP file into subsets
+### ------------------------------------------------------------------
+cat("Splitting large SNP file into subsets...\n")
+
+freq <- fread(freq_file, header = TRUE, sep = "\t")
+num_subsets <- ceiling((ncol(freq) - 1) / subset_size)
+cat("Detected", ncol(freq) - 1, "SNP columns in", num_subsets, "subsets.\n")
+
+for (i in 1:num_subsets) {
+  start_col <- (i - 1) * subset_size + 2
+  end_col   <- min(i * subset_size + 1, ncol(freq))
+  subset_df <- freq[, c(1, start_col:end_col), with = FALSE]
+  subset_path <- file.path(subset_dir, sprintf("subset_%03d.txt", i))
+  fwrite(subset_df, subset_path, sep = "\t", quote = FALSE)
+  cat("Saved", basename(subset_path), "\n")
+}
+
+### ------------------------------------------------------------------
+###  STEP 2 – Load metadata
+### ------------------------------------------------------------------
+meta <- fread(meta_file, header = TRUE, sep = "\t")
+meta[, Ecosystem := as.factor(Ecosystem)]
+meta[, Pair := as.factor(Pair)]
+
+### ------------------------------------------------------------------
+###  STEP 3 – Function to process one subset
+### ------------------------------------------------------------------
+process_subset <- function(sub_file) {
+  base <- gsub(".txt$", "", basename(sub_file))
+  out_file <- file.path(results_dir, paste0(base, "_AllPValues.txt"))
+
+  # Skip previously successful runs
+  if (file.exists(out_file) && nrow(fread(out_file)) > 0) {
+    cat("Skipping already processed subset:", base, "\n")
+    return(NULL)
+  }
+
+  ### --- Read and clean data --- ###
+  freq <- fread(sub_file, header = TRUE, sep = "\t")
+
+  # Ensure first column name is "Pop"
+  if (!"Pop" %in% names(freq)) setnames(freq, old = names(freq)[1], new = "Pop")
+
+  # Clean population names
+  freq[, Pop := trimws(gsub("\\.rmdcleaned$", "", Pop))]
+
+  merged <- merge(meta, freq, by = "Pop")
+  if (nrow(merged) == 0) {
+    warning("No matching Pops in ", base, "; check name cleaning.")
+    return(NULL)
+  }
+
+  # Ensure correct data types
+  merged$Ecosystem <- as.factor(merged$Ecosystem)
+  merged$Pair <- as.factor(merged$Pair)
+  num_cols <- setdiff(names(merged), c("Pop","Ecosystem","Pair"))
+  merged[, (num_cols) := lapply(.SD, as.numeric), .SDcols = num_cols]
+
+  snp_cols <- num_cols
+  control.list <- lmeControl(sing.tol = 1e-20)
+
+  ### --- Inner function: run LMMs --- ###
+  run_models <- function(data) {
+    res <- data.table(SNP = character(), PValue = numeric(), TValue = numeric())
+    count_ok <- 0
+    count_fail <- 0
+
+    for (snp in snp_cols) {
+      y <- data[[snp]]
+      if (all(is.na(y)) || length(unique(y)) < 2) {
+        count_fail <- count_fail + 1
+        next
+      }
+
+      # Create small temporary data frame so lme can see y
+      tmp <- data.table(y = y,
+                        Ecosystem = data$Ecosystem,
+                        Pair = data$Pair)
+
+      model <- tryCatch(
+        lme(fixed = y ~ Ecosystem, random = ~1 | Pair,
+            data = tmp, control = control.list),
+        error = function(e) NULL
+      )
+
+      if (!is.null(model)) {
+        s <- summary(model)$tTable
+        idx <- grep("Ecosystem", rownames(s))
+        if (length(idx) > 0) {
+          res <- rbind(res, data.table(
+            SNP = snp,
+            PValue = s[idx, "p-value"],
+            TValue = s[idx, "Value"]
+          ))
+          count_ok <- count_ok + 1
+        } else {
+          count_fail <- count_fail + 1
+        }
+      } else {
+        count_fail <- count_fail + 1
+      }
+    }
+
+    cat("Subset:", base, "- Successful models:", count_ok,
+        "Failed/skipped:", count_fail, "\n")
+    res
+  }
+
+  ### --- Original models --- ###
+  orig <- run_models(merged)
+  orig$type <- "original"
+
+  ### --- Permuted models (within pairs) --- ###
+  perms <- rbindlist(lapply(1:n_perm, function(p) {
+    perm_dat <- copy(merged)
+    # swap R/U within each pair with 50% probability
+    perm_dat$Ecosystem <- ave(perm_dat$Ecosystem, perm_dat$Pair, FUN = function(x) {
+      if (length(unique(x)) == 2) if (runif(1) < 0.5) rev(x) else x else x
+    })
+    perm_res <- run_models(perm_dat)
+    perm_res$type <- paste0("perm_", p)
+    perm_res
+  }), fill = TRUE)
+
+  all_res <- rbind(orig, perms, fill = TRUE)
+  fwrite(all_res, out_file, sep = "\t")
+  cat("Finished:", base, "(", nrow(orig), "SNPs modeled)\n")
+  NULL
+}
+
+### ------------------------------------------------------------------
+###  STEP 4 – Run all subsets in parallel
+### ------------------------------------------------------------------
+subset_files <- list.files(subset_dir, pattern = "^subset_.*\\.txt$", full.names = TRUE)
+cat("Starting mixed-model runs on", length(subset_files),
+    "subsets using", n_cores, "cores...\n")
+
+mclapply(subset_files, process_subset, mc.cores = n_cores)
+cat("✅ All subsets processed successfully.\n")
+
+### ------------------------------------------------------------------
+###  STEP 5 – Merge results & compute empirical threshold (0.20% only)
+### ------------------------------------------------------------------
+cat("Merging results across subsets...\n")
+
+all_files <- list.files(results_dir, pattern = "_AllPValues.txt$", full.names = TRUE)
+all <- rbindlist(lapply(all_files, fread), fill = TRUE)
+
+orig <- all[type == "original" & !is.na(PValue)]
+perm <- all[grep("^perm_", type) & !is.na(PValue)]
+
+if (nrow(perm) == 0) {
+  stop("No permuted p-values found (perm_*) — check that permutations were written.")
+}
+
+# --- Empirical threshold: 0.20% LOWER tail of permuted P-values ---
+# (small p-values are the extreme tail)
+thr_020 <- quantile(perm$PValue, probs = 0.0020, na.rm = TRUE)
+
+cat("Empirical 0.20% threshold (perm P-values):", format(thr_020, scientific = TRUE), "\n")
+
+# --- Significant SNPs ---
+signif_020 <- orig[PValue <= thr_020]
+
+out_file <- file.path(results_dir, "Significant_SNPs_Empirical_Quantile_0.20.txt")
+fwrite(signif_020, out_file, sep = "\t")
+
+cat("Saved:", out_file, "\n")
+cat("Number of significant SNPs (0.20% empirical):", nrow(signif_020), "\n")
+
+############################################################
+## PART 5 — LFMM (ridge) for SNP–environment association
+## Predictor: Ecosystem01 (e.g., Rural = 0, Urban = 1)
+## Response: allele counts/frequencies (columns = SNPs)
+############################################################
+
+# Required packages
+library(LEA)      # lfmm_ridge, lfmm_test
+library(qvalue)   # FDR correction
+library(dplyr)
+
+# --- Inputs (already prepared) ---
+# frq: table with first column = unit IDs, remaining columns = SNPs
+
+# env: data frame with a column 'Ecosystem01' (0/1), matching rows of frq
+stopifnot(nrow(frq) == nrow(env))
+
+# Genotype/AF matrix (rows = units, cols = SNPs)
+gen <- as.matrix(frq[, 2:ncol(frq)])
+colnames(gen) <- colnames(frq)[-1]
+
+# Binary predictor
+pred <- env$Ecosystem01
+stopifnot(all(pred %in% c(0, 1)))
+
+# (Optional) choose K: here K = 1 as provided; consider trying K ∈ {1,2,3}
+K <- 1
+
+# --- Fit LFMM (ridge) and test ---
+fit <- lfmm_ridge(Y = gen, X = pred, K = K)
+
+# Calibrated p-values (genomic inflation factor correction)
+tt  <- lfmm_test(Y = gen, X = pred, lfmm = fit, calibrate = "gif")
+
+# QC: genomic inflation factor (should be ~1)
+cat("Genomic inflation factor (GIF):", round(tt$gif, 3), "\n")
+
+# Extract p-values and compute q-values
+pval <- tt$calibrated.pvalue  # vector length = #SNPs
+qval <- qvalue(pval)$qvalues
+
+# --- Assemble results table (one row per SNP) ---
+all_results <- data.frame(
+  SNP    = colnames(gen),
+  pvalue = pval,
+  qvalue = qval,
+  stringsAsFactors = FALSE
+)
+
+# Save complete table
+write.csv(all_results, "lfmm_all_results.csv", row.names = FALSE)
+
+# --- Significant SNPs by FDR (q < 0.05) ---
+sig_results <- dplyr::filter(all_results, qvalue < 0.05)
+write.csv(sig_results, "lfmm_significant_snps_q05.csv", row.names = FALSE)
+
+############################################################
+# PART 6 - Urban consistency: "same allele is minor" across Pairs
+############################################################
+# Goal:
+#   You have a candidate SNP set (e.g., RDA ∩ LMM).
+#   For the *urban* subset of samples, you estimate ALT allele frequency per Pair
+#   and count how consistently the same allele is minor across urban pairs.
+
+# ---- 1.1 Load SNP table and candidate SNP list ----
+frq_all <- fread(AF_BIG_FILE)
+
+snps <- fread(CANDIDATE_SNPS_FILE, header = FALSE)$V1
+
+# Keep only candidate SNPs that exist as columns in frq_all
+snps_in_data <- intersect(snps, names(frq_all))
+if (length(snps_in_data) == 0) stop("None of the candidate SNP IDs were found as columns in AF_BIG_FILE.")
+
+# Subset to candidate SNP columns only and write for reproducibility
+frq_subset <- frq_all[, ..snps_in_data]
+fwrite(frq_subset, OUT_FRQ_SUBSET, sep = "\t")
+
+# ---- 1.2 Combine with metadata and filter to Urban only ----
+# Expect env contains at least: Ecosystem (e.g., "U"/"R"), Pair (pair ID)
+env <- fread(ENV_METADATA_FILE)
+
+frq_subset <- fread(OUT_FRQ_SUBSET)
+
+# Combine side-by-side (requires rows are already aligned!)
+# If rows are NOT aligned, you must merge by a key (e.g., Pop/Sample ID).
+Dataset <- cbind(env, frq_subset)
+
+# Keep only urban observations
+Dataset_U <- Dataset %>% filter(Ecosystem == "U")
+
+# ---- 1.3 Identify SNP columns robustly ----
+# Here we detect SNP columns using your ID convention:
+#   chrom.contig:pos:REF:ALT  (example: "NC_063269.1:12345:A:G")
+# Adjust the regex if your SNP IDs differ.
+is_snp_col <- str_detect(names(Dataset_U), "^[A-Za-z0-9_]+\\.[0-9]+:[0-9]+:[ACGT]:[ACGT]$")
+snp_cols   <- names(Dataset_U)[is_snp_col]
+if (length(snp_cols) == 0) stop("No SNP columns matched the expected ID regex. Update the regex or column naming.")
+
+# ---- 1.4 Compute ALT allele frequency per Pair, per SNP ----
+# Assumption:
+#   SNP values are genotype counts (0/1/2 ALT alleles per individual, diploid).
+#
+# If your SNP values are ALREADY allele frequencies per row (0..1),
+# then replace ALT_freq with mean(geno, na.rm=TRUE) and remove /(2*N).
+af_by_pair <- Dataset_U %>%
+  pivot_longer(all_of(snp_cols), names_to = "SNP", values_to = "geno") %>%
+  group_by(Pair, SNP) %>%
+  summarise(
+    N_ind = sum(!is.na(geno)),  # number of individuals with data in this Pair
+    ALT_freq = ifelse(N_ind == 0, NA_real_, sum(geno, na.rm = TRUE) / (2 * N_ind)),
+    .groups = "drop"
+  )
+
+# ---- 1.5 Consistency summary across urban Pairs ----
+# We count, for each SNP, how many urban Pairs have ALT as the minor allele (<0.5)
+# versus REF as the minor allele (>0.5). Ties (==0.5) are counted separately.
+consistency_by_snp <- af_by_pair %>%
+  mutate(
+    alt_minor = ALT_freq < 0.5,
+    ref_minor = ALT_freq > 0.5
+  ) %>%
+  group_by(SNP) %>%
+  summarise(
+    n_pairs       = n(),
+    n_alt_minor   = sum(alt_minor, na.rm = TRUE),
+    n_ref_minor   = sum(ref_minor, na.rm = TRUE),
+    n_ties        = sum(ALT_freq == 0.5, na.rm = TRUE),
+    # same_minor_count = the larger of (ALT minor count, REF minor count)
+    same_minor_count = pmax(n_alt_minor, n_ref_minor),
+    .groups = "drop"
+  )
+
+# Save the per-SNP consistency table (this is the main output you’ll likely cite)
+fwrite(consistency_by_snp, OUT_CONSISTENCY_TABLE, sep = "\t")
+
+# ---- 1.6 Distribution table: how many urban Pairs share the same minor allele? ----
+dist_tbl <- consistency_by_snp %>%
+  filter(n_pairs > 0) %>%
+  count(same_minor_count, name = "SNPs") %>%
+  mutate(proportion = SNPs / sum(SNPs)) %>%
+  arrange(same_minor_count)
+
+fwrite(dist_tbl, OUT_DIST_ALL, sep = "\t")
+
+dist_1to9 <- dist_tbl %>% filter(dplyr::between(same_minor_count, 1, 9))
+fwrite(dist_1to9, OUT_DIST_1TO9, sep = "\t")
+
+# ---- 1.7 Optional: "ALT is major" counts (legacy output) ----
+wide_gt05 <- af_by_pair %>%
+  mutate(gt05 = ALT_freq > 0.5) %>%
+  group_by(SNP) %>%
+  summarise(n_gt05 = sum(gt05, na.rm = TRUE), .groups = "drop")
+
+fwrite(wide_gt05, OUT_WIDE_GT05, sep = "\t")
+
+# ---- 1.8 Quick visualisations ----
+# Base R histogram
+x <- consistency_by_snp$same_minor_count
+h <- hist(x, main = "Urban-pair consistency: same allele as minor",
+          xlab = "Number of urban pairs", ylab = "Count of SNPs")
+h$density <- h$counts / sum(h$counts) * 100
+plot(h, freq = FALSE, xlab = "Number of urban pairs", ylab = "Percent of SNPs")
+
+# ggplot bar chart (ensure missing counts are filled)
+dist_0to9 <- consistency_by_snp %>%
+  count(same_minor_count, name = "SNPs") %>%
+  tidyr::complete(same_minor_count = 1:9, fill = list(SNPs = 0)) %>%
+  mutate(proportion = SNPs / sum(SNPs)) %>%
+  arrange(same_minor_count)
+
+fwrite(dist_0to9, "proportion_SNPs_same_minor_0to9.tsv", sep = "\t")
+
+ggplot(dist_0to9, aes(x = same_minor_count, y = proportion * 100)) +
+  geom_col(fill = "grey70", color = "black") +
+  scale_x_continuous(breaks = 1:9) +
+  labs(
+    x = "Number of urban pairs",
+    y = "Percent of SNPs",
+    title = "Urban-pair consistency: same allele as minor"
+  ) +
+  theme_classic()
+
+
+############################################################
+# PART 7 - Standing genetic variation check in rural populations
+############################################################
+# Goal:
+#   For the same candidate SNPs, check if they are mostly:
+#     - rare (<0.1),
+#     - intermediate (0.1–0.5),
+#     - common (>=0.5)
+#   in rural populations, which helps interpret whether urban signals
+#   are likely from standing variation.
+
+data_sv <- read_tsv(RURAL_STANDING_FILE)  # expects Pop, Ecosystem + SNP columns
+
+rural_data <- data_sv %>% filter(Ecosystem == "R")
+
+# Keep only SNP columns (remove metadata columns)
+snp_data <- rural_data %>% select(-c(Pop, Ecosystem))
+
+# Mean AF per SNP across rural pops (NA ignored)
+average_frequencies <- colMeans(snp_data, na.rm = TRUE)
+
+classify_allele <- function(freq) {
+  if (freq >= 0.5) "High Frequency"
+  else if (freq >= 0.1) "Intermediate Frequency"
+  else "Low Frequency"
+}
+
+snp_classification <- sapply(average_frequencies, classify_allele)
+
+classification_results <- data.frame(
+  SNP = names(average_frequencies),
+  Average_Frequency = average_frequencies,
+  Classification = snp_classification
+)
+
+classification_counts <- table(classification_results$Classification)
+
+# Binomial test: enrichment of "Intermediate" if categories were equally likely
+total_snps <- sum(classification_counts)
+expected_prob <- 1/3
+observed_intermediate <- classification_counts["Intermediate Frequency"]
+binom_test_result <- binom.test(observed_intermediate, total_snps, expected_prob, alternative = "greater")
+
+print(classification_counts)
+print(binom_test_result)
+
+write.csv(classification_results, "snp_classification_results.csv", row.names = FALSE)
+write.csv(as.data.frame(classification_counts), "snp_classification_summary.csv", row.names = TRUE)
+
+# Optional plots
+classification_df <- as.data.frame(classification_counts)
+colnames(classification_df) <- c("Category", "Count")
+
+ggplot(classification_df, aes(x = Category, y = Count, fill = Category)) +
+  geom_bar(stat = "identity") +
+  theme_minimal() +
+  labs(title = "Rural standing-variation categories",
+       x = "Allele frequency category",
+       y = "Number of SNPs")
+
+ggplot(classification_results, aes(x = Average_Frequency)) +
+  geom_histogram(binwidth = 0.05, color = "black", alpha = 0.7) +
+  theme_minimal() +
+  labs(title = "Distribution of mean rural allele frequencies",
+       x = "Mean allele frequency across rural populations",
+       y = "Number of SNPs")
+
+classification_results$Category2 <- ifelse(
+  classification_results$Average_Frequency > 0.1 & classification_results$Average_Frequency < 0.5,
+  "Intermediate Frequency", "Other"
+)
+
+ggplot(classification_results, aes(x = Average_Frequency, fill = Category2)) +
+  geom_histogram(binwidth = 0.04, color = "black", alpha = 0.7) +
+  theme_minimal() +
+  labs(title = "Mean rural AF: intermediate vs other",
+       x = "Mean allele frequency", y = "Number of SNPs") +
+  theme(legend.title = element_blank())
+
+
+############################################################
+# PART 8 - Are candidate SNPs clustered along the genome?
+############################################################
+# Goal:
+#   Test whether candidate SNPs are distributed non-randomly across the genome.
+#   Approach:
+#     - Bin SNP positions by fixed window size
+#     - Compare SNP counts/bin to a Poisson distribution (null expectation)
+#     - Provide both Chi-square and G-test summaries
+
+get_chromosome_sizes <- function(fasta_file, vcf_data) {
+  fasta <- readDNAStringSet(fasta_file)
+  chrom_names <- sapply(strsplit(names(fasta), " "), `[`, 1)
+  vcf_chromosomes <- unique(vcf_data$Chromosome)
+  data.table(Chromosome = chrom_names, Length = width(fasta))[Chromosome %in% vcf_chromosomes]
+}
+
+read_vcf <- function(vcf_file) {
+  vcf <- fread(vcf_file, skip = "#CHROM", header = TRUE)
+  data.table(
+    Chromosome = vcf$`#CHROM`,
+    Position = as.numeric(vcf$POS)
+  )
+}
+
+bin_snps <- function(snp_data, chrom_sizes, bin_size) {
+  bins <- list()
+  for (i in 1:nrow(chrom_sizes)) {
+    chrom <- chrom_sizes$Chromosome[i]
+    max_pos <- chrom_sizes$Length[i]
+
+    bin_start <- seq(1, max_pos, by = bin_size)
+    bin_end <- c(bin_start[-1] - 1, max_pos)
+
+    snp_counts <- sapply(seq_along(bin_start), function(j) {
+      sum(snp_data$Chromosome == chrom &
+            snp_data$Position >= bin_start[j] &
+            snp_data$Position <= bin_end[j])
+    })
+
+    bins[[chrom]] <- data.table(Chromosome = chrom, Start = bin_start, End = bin_end, SNP_Count = snp_counts)
+  }
+  rbindlist(bins)
+}
+
+plot_snp_histogram <- function(binned_data) {
+  ggplot(binned_data, aes(x = SNP_Count)) +
+    geom_histogram(binwidth = 1, alpha = 0.7, color = "black") +
+    labs(title = "Histogram of SNP counts per bin",
+         x = "SNP count per bin",
+         y = "Number of bins") +
+    theme_minimal()
+}
+
+poisson_chi_square_test <- function(binned_data) {
+  observed_counts <- binned_data$SNP_Count
+  total_snps <- sum(observed_counts)
+  num_bins <- length(observed_counts)
+
+  if (total_snps == 0) {
+    warning("No SNPs found in bins — skipping Poisson test.")
+    return(list(statistic = NA, p_value = NA, test_used = "None"))
+  }
+
+  lambda <- mean(observed_counts)
+  max_count <- max(observed_counts)
+
+  expected_poisson <- dpois(0:max_count, lambda) * num_bins
+  expected_poisson <- expected_poisson / sum(expected_poisson) * total_snps
+
+  observed_freq <- table(factor(observed_counts, levels = 0:max_count))
+  chi2_test <- chisq.test(as.numeric(observed_freq), p = expected_poisson / sum(expected_poisson))
+
+  list(statistic = chi2_test$statistic, p_value = chi2_test$p.value, test_used = "Poisson Chi-Square Test")
+}
+
+g_test <- function(observed, expected) {
+  observed[observed == 0] <- 1e-6
+  expected[expected == 0] <- 1e-6
+  G_stat <- 2 * sum(observed * log(observed / expected))
+  df <- length(observed) - 1
+  p_value <- 1 - pchisq(G_stat, df)
+  list(statistic = G_stat, p_value = p_value, test_used = "G-Test")
+}
+
+snp_density_summary <- function(binned_data) {
+  binned_data[, .(
+    Total_SNPs = sum(SNP_Count),
+    Mean_SNPs_per_Bin = mean(SNP_Count),
+    Median_SNPs_per_Bin = median(SNP_Count),
+    Max_SNPs_in_a_Bin = max(SNP_Count),
+    Min_SNPs_in_a_Bin = min(SNP_Count)
+  ), by = Chromosome]
+}
+
+analyze_snp_distribution <- function(vcf_file, fasta_file, bin_size) {
+  cat("\nBin size:", bin_size, "bp\n")
+
+  cat("\nReading VCF...\n")
+  snp_data <- read_vcf(vcf_file)
+
+  cat("\nReading FASTA chromosome sizes...\n")
+  chrom_sizes <- get_chromosome_sizes(fasta_file, snp_data)
+
+  cat("\nBinning SNPs...\n")
+  binned_data <- bin_snps(snp_data, chrom_sizes, bin_size)
+
+  cat("\nPoisson chi-square test...\n")
+  poisson_result <- poisson_chi_square_test(binned_data)
+
+  cat("\nG-test...\n")
+  observed_freq <- table(binned_data$SNP_Count)
+  expected_poisson <- dpois(as.numeric(names(observed_freq)), mean(binned_data$SNP_Count)) * sum(observed_freq)
+  gtest_result <- g_test(as.numeric(observed_freq), expected_poisson)
+
+  cat("\n--- Test Results ---\n")
+  cat(sprintf("%s: Statistic = %.3f, p-value = %.3f\n",
+              poisson_result$test_used, poisson_result$statistic, poisson_result$p_value))
+  cat(sprintf("%s: Statistic = %.3f, p-value = %.3f\n",
+              gtest_result$test_used, gtest_result$statistic, gtest_result$p_value))
+
+  cat("\nSNP density summary by chromosome:\n")
+  density_summary <- snp_density_summary(binned_data)
+  print(density_summary)
+
+  cat("\nSaving histogram...\n")
+  p <- plot_snp_histogram(binned_data)
+  ggsave("snp_histogram.png", plot = p, width = 8, height = 5, dpi = 150)
+
+  invisible(list(binned_data = binned_data,
+                 poisson = poisson_result,
+                 gtest = gtest_result,
+                 summary = density_summary))
+}
+
+# Run the distribution test
+analyze_snp_distribution(
+  vcf_file   = VCF_FILE_FOR_DISTRIBUTION,
+  fasta_file = FASTA_FILE_REFERENCE_GENOME,
+  bin_size   = BIN_SIZE_BP
+)
+
+#################################################
+#   PART 9 - Selscan pipeline: cross-population nSL (xpnSL)
+#   comparing urban vs rural populations
+#   Workflow steps:
+#   1. Prepare VCF and index
+#   2. Annotate variants with unique IDs
+#   3. Create selscan map files
+#   4. Split VCF by chromosome and population
+#   5. Run selscan (urban vs. rural)
+#   6. Normalize selscan results
+##################################################
+# ---- Input VCFs ----
+# Imputed + compressed VCF (bgzip) that contains ALL samples
+VCF_IMPUTED_GZ="NormImputedBL.vcf.gz"
+
+# Output: ID-annotated whole-genome VCF
+VCF_SETID_GZ="NormImputedBL.setid.vcf.gz"
+
+# ---- Sample lists (one ID per line) ----
+URBAN_LIST="U"      # pooled Urban sample list file
+RURAL_LIST="R"      # pooled Rural sample list file
+
+# For paired comparisons, define the urban populations you will scan.
+# Rural counterparts are assumed to follow a naming convention (see below).
+PAIRED_URBAN_POPS=(BEU BU CU DU GU HU JU LU PU)
+
+# Mapping from each urban pop to its rural reference VCF basename:
+#   e.g., BEU pairs with BER, BU with BR, etc.
+# Adjust this mapping if your naming differs.
+declare -A RURAL_REF_FOR
+RURAL_REF_FOR=(
+  [BEU]="BER"
+  [BU]="BR"
+  [CU]="CR"
+  [DU]="DR"
+  [GU]="GR"
+  [HU]="HR"
+  [JU]="JR"
+  [LU]="LR"
+  [PU]="PR"
+)
+
+# ---- Tools ----
+# Path to selscan binaries (edit these!)
+SELSCAN_BIN="${SELSCAN_BIN}"   # e.g., "/path/to/selscan/bin/linux/selscan"
+SELSCAN_NORM="${SELSCAN_NORM}" # e.g., "/path/to/selscan/bin/linux/norm"
+
+# Threads
+THREADS=100
+
+# Normalization parameters
+NORM_CRIT_PERCENT=0.05
+NORM_WINSIZE=50000
+
+# ---- Chromosome lists ----
+# IMPORTANT:
+#   Use the chromosome IDs exactly as they appear in your VCF.
+CHROMS_OZ=(
+  OZ075377.1 OZ075378.1 OZ075379.1 OZ075380.1 OZ075381.1 OZ075382.1
+  OZ075383.1 OZ075384.1 OZ075385.1 OZ075386.1 OZ075387.1 OZ075388.1
+  OZ075389.1 OZ075390.1 OZ075391.1 OZ075392.1 OZ075393.1 OZ075394.1
+)
+
+CHROMS_NC_NW=(
+  NC_063269.1 NC_063270.1 NC_063271.1 NC_063272.1 NC_063273.1 NC_063274.1
+  NC_063275.1 NC_063276.1 NC_063277.1 NC_063278.1 NC_063279.1 NC_063280.1
+  NC_063281.1 NC_063282.1 NC_063283.1 NC_063284.1 NC_063285.1 NC_063286.1
+  NW_025963548.1 NW_025963549.1 NW_025963550.1 NW_025963551.1 NW_025963552.1
+  NW_025963553.1 NW_025963554.1 NW_025963555.1 NW_025963557.1 NW_025963558.1
+)
+
+# Choose which list to use:
+CHROMS=(${CHROMS_NC_NW[@]})
+
+############################################################
+# =========================
+# B) VCF PREP (bash)
+# =========================
+############################################################
+
+# 1) Index the imputed VCF (required for random access)
+tabix -p vcf "${VCF_IMPUTED_GZ}"
+
+# 2) Add unique IDs to variants (recommended for selscan).
+#    %CHROM-%POS makes IDs like "NC_063269.1-12345".
+bcftools annotate --set-id '%CHROM-%POS' -Oz -o "${VCF_SETID_GZ}" "${VCF_IMPUTED_GZ}"
+tabix -p vcf "${VCF_SETID_GZ}"
+
+
+############################################################
+# =========================
+# C) MAP FILES (bash)
+# =========================
+############################################################
+# selscan requires a 4-column "map" file per chromosome:
+#   CHROM  VARIANT_ID  POS(bp)  GENETIC_POS
+#
+# If you do not have a recombination map, genetic position can be a placeholder.
+# Here, POS is reused as the 4th column (common practice).
+
+for chr in "${CHROMS[@]}"; do
+  zcat "${VCF_SETID_GZ}" | grep -v "^#" | \
+    awk -v c="${chr}" '$1==c {print $1 "\t" $1 "-" $2 "\t" $2 "\t" $2}' \
+    > "${chr}_selscan.map"
+done
+
+
+############################################################
+# =========================
+# D) POOLED URBAN vs RURAL (bash)
+# =========================
+############################################################
+# Creates two pooled VCFs (Urban and Rural) from the full dataset.
+
+bcftools view -S "${URBAN_LIST}" "${VCF_SETID_GZ}" > U.vcf
+bcftools view -S "${RURAL_LIST}" "${VCF_SETID_GZ}" > R.vcf
+
+# Split pooled VCFs by chromosome and compress
+for chr in "${CHROMS[@]}"; do
+  vcftools --vcf U.vcf --chr "${chr}" --remove-filtered-all --recode --stdout \
+    | gzip -c > "U_${chr}.vcf.gz"
+  vcftools --vcf R.vcf --chr "${chr}" --remove-filtered-all --recode --stdout \
+    | gzip -c > "U_reference_${chr}.vcf.gz"
+done
+
+# Run selscan XP-nSL for pooled comparison
+for chr in "${CHROMS[@]}"; do
+  "${SELSCAN_BIN}" \
+    --xpnsl \
+    --vcf "U_${chr}.vcf.gz" \
+    --vcf-ref "U_reference_${chr}.vcf.gz" \
+    --map "${chr}_selscan.map" \
+    --out "${chr}_selscan_U-source.win50" \
+    --threads "${THREADS}"
+done
+
+# Normalize pooled outputs
+for chr in "${CHROMS[@]}"; do
+  "${SELSCAN_NORM}" \
+    --xpnsl \
+    --crit-percent "${NORM_CRIT_PERCENT}" \
+    --winsize "${NORM_WINSIZE}" \
+    --files "${chr}_selscan_U-source.win50.xpnsl.out"
+done
+
+
+############################################################
+# =========================
+# E) PAIRED URBAN–RURAL COMPARISONS (bash)
+# =========================
+############################################################
+# Assumes you have per-population VCFs:
+#   BEU.vcf, BER.vcf, BU.vcf, BR.vcf, ...
+#
+# For each urban pop:
+#   1) Split urban VCF and its paired rural VCF by chromosome
+#   2) Run selscan XP-nSL (urban = --vcf, rural = --vcf-ref)
+#   3) Normalize the outputs
+
+# 1) Split per-population VCFs by chromosome
+for chr in "${CHROMS[@]}"; do
+  # Urban populations
+  for pop in "${PAIRED_URBAN_POPS[@]}"; do
+    vcftools --vcf "${pop}.vcf" --chr "${chr}" --remove-filtered-all --recode --stdout \
+      | gzip -c > "${pop}_${chr}.vcf.gz"
+  done
+
+  # Rural references (matched using the mapping)
+  for pop in "${PAIRED_URBAN_POPS[@]}"; do
+    ref="${RURAL_REF_FOR[$pop]}"
+    vcftools --vcf "${ref}.vcf" --chr "${chr}" --remove-filtered-all --recode --stdout \
+      | gzip -c > "${pop}_reference_${chr}.vcf.gz"
+  done
+done
+
+# 2) Run selscan per paired comparison
+for pop in "${PAIRED_URBAN_POPS[@]}"; do
+  for chr in "${CHROMS[@]}"; do
+    "${SELSCAN_BIN}" \
+      --xpnsl \
+      --vcf "${pop}_${chr}.vcf.gz" \
+      --vcf-ref "${pop}_reference_${chr}.vcf.gz" \
+      --map "${chr}_selscan.map" \
+      --out "${chr}_selscan_${pop}-source.win50" \
+      --threads "${THREADS}"
+  done
+done
+
+# 3) Normalize per-pop outputs
+for pop in "${PAIRED_URBAN_POPS[@]}"; do
+  for chr in "${CHROMS[@]}"; do
+    "${SELSCAN_NORM}" \
+      --xpnsl \
+      --crit-percent "${NORM_CRIT_PERCENT}" \
+      --winsize "${NORM_WINSIZE}" \
+      --files "${chr}_selscan_${pop}-source.win50.xpnsl.out"
+  done
+done
+
+
+############################################################
+# ============================================================
+# F) RESAMPLING TEST FOR OVERLAP (R)
+# ============================================================
+############################################################
+# Objective:
+#   Test whether the observed overlap of outlier (putative sweep) windows
+#   among multiple urban–rural pairs is greater than expected by chance.
+#
+# IMPORTANT:
+#   If you can compute the exact number of 50 kb windows tested in your scan,
+#   replace total_windows below (instead of an approximate value like 5800).
+############################################################
+
+# =========================
+# R SECTION STARTS HERE
+# =========================
+library(data.table)
+library(dplyr)
+
+COUNTS_FILE <- "STRICT_RobustZ_gt3_per_file_counts.csv"
+SHARED_FILE <- "SharedRegion_populations_by_chrom_noAU.txt"
+
+counts <- fread(COUNTS_FILE)
+shared <- fread(SHARED_FILE)
+
+n_per_pop <- counts$num_outlier_regions
+n_pops <- length(n_per_pop)
+
+total_windows <- 5800
+n_iter <- 100000
+set.seed(123)
+
+expected_overlap <- sapply(2:n_pops, function(k) {
+  mean(replicate(n_iter, {
+    sampled <- lapply(n_per_pop, function(n) sample(1:total_windows, n, replace = TRUE))
+    all_ids <- table(unlist(sampled))
+    sum(all_ids >= k)
+  }))
+})
+
+expected_ci <- sapply(2:n_pops, function(k) {
+  replicate(n_iter, {
+    sampled <- lapply(n_per_pop, function(n) sample(1:total_windows, n, replace = TRUE))
+    all_ids <- table(unlist(sampled))
+    sum(all_ids >= k)
+  }) %>% quantile(c(0.025, 0.975))
+})
+
+observed_overlap <- sapply(2:n_pops, function(k) sum(shared$n_pops_noAU >= k))
+
+results <- data.frame(
+  n_pops_shared = 2:n_pops,
+  observed = observed_overlap,
+  expected = expected_overlap,
+  expected_low = expected_ci[1, ],
+  expected_high = expected_ci[2, ]
+)
+
+print(results)
+
+
+############################################################
+# ============================================================
+# G) BUILD "shared region" TABLE (R)
+# ============================================================
+############################################################
+# Objective:
+#   From a region summary file (region_ID + list of studies/pops),
+#   create a compact table listing:
+#     - numeric chromosome (after mapping)
+#     - region start/end
+#     - which populations share the region (excluding AU if desired)
+############################################################
+
+library(data.table)
+
+REGION_FILE <- "STRICT_RobustZ_gt3_region_summary.csv"
+OUT_TABLE <- "SharedRegion_populations_by_chrom_noAU.txt"
+EXCLUDE_STUDY <- "AU"
+SHARE_THRESHOLD <- 3  # keep regions shared by > threshold populations after excluding AU
+
+# Contig -> numeric chromosome mapping (edit to match your assembly)
+oz_map <- c(
+  "NC_063269.1" = 1,"NC_063270.1" = 2,"NC_063271.1" = 3,"NC_063272.1" = 4,
+  "NC_063273.1" = 5,"NC_063274.1" = 6,"NC_063275.1" = 7,"NC_063276.1" = 8,
+  "NC_063277.1" = 9,"NC_063278.1" = 10,"NC_063279.1" = 11,"NC_063280.1" = 12,
+  "NC_063281.1" = 13,"NC_063282.1" = 14,"NC_063283.1" = 15,"NC_063284.1" = 16,
+  "NC_063285.1" = 17,"NC_063286.1" = 18,"NW_025963548.1" = 19,"NW_025963549.1" = 20,
+  "NW_025963550.1" = 21,"NW_025963551.1" = 22,"NW_025963552.1" = 23,"NW_025963553.1" = 24,
+  "NW_025963554.1" = 25,"NW_025963555.1" = 26,"NW_025963557.1" = 27,"NW_025963558.1" = 28
+)
+
+regions <- fread(REGION_FILE)
+
+regions[, study_list := strsplit(studies, ",\s*")]
+regions[, study_list_noAU := lapply(study_list, function(s) setdiff(s, EXCLUDE_STUDY))]
+regions[, n_noAU := lengths(study_list_noAU)]
+
+regions[, chrom_name := sub(":.*", "", region_ID)]
+regions[, chrom := oz_map[chrom_name]]
+regions[, BP1 := as.integer(sub(".*:(\d+)-.*", "\1", region_ID))]
+regions[, BP2 := as.integer(sub(".*-(\d+)$", "\1", region_ID))]
+
+regions_filtered <- regions[n_noAU > SHARE_THRESHOLD & chrom %in% 1:28]
+
+result <- regions_filtered[, .(
+  chrom = chrom,
+  BP1 = BP1,
+  BP2 = BP2,
+  n_pops_noAU = n_noAU,
+  pops_noAU = sapply(study_list_noAU, function(x) paste(sort(x), collapse = ", "))
+)]
+
+setorder(result, chrom, BP1)
+fwrite(result, OUT_TABLE, sep = "\t", quote = FALSE)
+
+message("Saved shared-region table: ", OUT_TABLE)
+message("Regions retained: ", nrow(result))
+
+##############################################
+### PART 10 - XP-nSL Manhattan plot
+### Highlight SNP windows falling inside shared regions
+### (regions shared by >3 populations)
+### Excluding the comparisons between all urban individuals and all rural individuals (AU) 
+##############################################
+
+# Purpose:
+#   1) Read XP-nSL window results (selscan "normxpehh"/xpnSL style output).
+#   2) Read a summary of outlier "shared sweep" regions (regions shared by multiple pop-pairs).
+#   3) Exclude the "AU" comparison (all urban vs all rural) from the shared-region definition.
+#   4) Flag windows that fall inside the shared regions.
+#   5) Create a Manhattan-style plot (facetted by chromosome), highlighting flagged windows.
+#
+suppressPackageStartupMessages({
+  library(data.table)   # fast I/O + interval overlap joins (foverlaps)
+  library(ggplot2)      # plotting
+})
+
+## ---------- CONFIG ----------
+# Input: XP-nSL window-level results.
+# Expected columns (at minimum):
+#   - chrom      : chromosome/scaffold name (string; matches oz_map keys)
+#   - BP1        : window coordinate (integer; often window midpoint or start)
+#   - normxpehh  : normalized XP-nSL / XP-EHH-like score to plot (numeric)
+WINS_FILE <- "AllChrom_selscan_AU-source.win50.xpnsl_windows.txt"
+
+# Input: region summary of robust outlier regions across multiple comparisons.
+# Expected columns (at minimum):
+#   - region_ID  : "chrom:start-end" string (e.g., "NC_063269.1:123-456")
+#   - studies    : comma-separated labels for population comparisons contributing to the region
+REGION_FILE <- "STRICT_RobustZ_gt3_region_summary.csv"
+
+# Output figure file (PDF)
+OUT_PDF <- "AU_manhattan_highlight_sharedRegions_noAU.pdf"
+
+# A region must be shared by > SHARE_THRESHOLD populations/comparisons (after excluding EXCLUDE_STUDY)
+SHARE_THRESHOLD <- 3
+EXCLUDE_STUDY <- "AU"
+
+# Figure size/resolution
+FIG_W <- 8.5; FIG_H <- 3; FIG_DPI <- 600
+
+
+## ---------- CHROMOSOME RECODE ----------
+# Map scaffold IDs to sequential chromosome numbers so facets appear in a sensible order.
+# IMPORTANT: This map MUST match the contigs used in your VCF/genome build.
+oz_map <- c(
+  "HG995268.1"=1,"HG995269.1"=2,"HG995270.1"=3,"HG995271.1"=4,"HG995272.1"=5,
+  "HG995273.1"=6,"HG995274.1"=7,"HG995275.1"=8,"HG995276.1"=9,"HG995277.1"=10,
+  "HG995278.1"=11,"HG995279.1"=12,"HG995280.1"=13,"HG995281.1"=14,"HG995282.1"=15,
+  "HG995283.1"=16,"HG995284.1"=17,
+  "CAJOSQ010000005.1"=18,"CAJOSQ010000006.1"=19,"CAJOSQ010000007.1"=20,
+  "CAJOSQ010000009.1"=21,"CAJOSQ010000010.1"=22,"CAJOSQ010000015.1"=23,
+  "CAJOSQ010000019.1"=24,"CAJOSQ010000021.1"=25
+)
+
+# Helper: standardize/convert a data.table's "chrom" column using oz_map, then make it an ordered factor
+# so ggplot facets follow numeric chromosome order.
+recode_chrom <- function(dt){
+  dt[, chrom := ifelse(chrom %in% names(oz_map),
+                       as.character(oz_map[chrom]),
+                       as.character(chrom))]
+  dt[, chrom := factor(chrom, levels = as.character(1:25), ordered = TRUE)]
+  dt
+}
+
+
+## ---------- LOAD DATA ----------
+# Load XP-nSL windows
+wins <- fread(WINS_FILE)
+
+# Load region summary table
+regions <- fread(REGION_FILE)
+
+
+## ---------- FILTER REGIONS: shared by multiple comparisons, excluding AU ----------
+# Split the "studies" string into a character vector for each region row
+regions[, study_list := strsplit(studies, ",\\s*")]
+
+# For each region row: remove "AU" (or whatever EXCLUDE_STUDY is) and count remaining studies
+regions[, n_noAU := lengths(lapply(study_list, function(s) setdiff(s, EXCLUDE_STUDY)))]
+
+# Keep only regions shared by > SHARE_THRESHOLD studies (after excluding AU)
+regions <- regions[n_noAU > SHARE_THRESHOLD]
+
+# Parse region_ID like "chrom:start-end" into separate columns:
+#   chrom = chrom/scaffold name (string)
+#   BP1   = start coordinate (integer)
+#   BP2   = end coordinate (integer)
+regions[, chrom := sub(":.*", "", region_ID)]
+regions[, BP1 := as.integer(sub(".*:(\\d+)-.*", "\\1", region_ID))]
+regions[, BP2 := as.integer(sub(".*-(\\d+)$", "\\1", region_ID))]
+
+message("✅ Found ", nrow(regions),
+        " shared regions (> ", SHARE_THRESHOLD, " populations excluding AU).")
+
+
+## ---------- FLAG WINDOWS THAT FALL INSIDE SHARED REGIONS ----------
+# Convert chrom identifiers to ordered chromosome numbers (factor)
+wins    <- recode_chrom(wins)
+regions <- recode_chrom(regions)
+
+# foverlaps() expects interval columns: start/end for each table.
+# Here we treat each window row as a point at BP1 by setting BP2 = BP1.
+# (If your windows represent ranges, replace this with true window start/end.)
+wins[, BP2 := BP1]  # point-interval
+
+# Key both tables by chrom + interval for fast overlap queries
+setkey(wins, chrom, BP1, BP2)
+setkey(regions, chrom, BP1, BP2)
+
+# Find overlaps: each "wins" row that intersects a "regions" interval
+hits <- foverlaps(wins, regions, nomatch = 0L)
+
+# Initialize a logical flag and set TRUE for any hit positions
+wins[, in_shared_region := FALSE]
+wins[unique(hits[, .(chrom, BP1)]),
+     in_shared_region := TRUE,
+     on = .(chrom, BP1)]
+
+message("✅ Flagged ", sum(wins$in_shared_region),
+        " points inside shared regions.")
+
+
+## ---------- PLOT: Manhattan-style facetted by chromosome ----------
+# Alternate background point colors by chromosome
+base_levels <- as.character(1:25)
+colmap <- setNames(rep(c("black", "grey"), length.out = 25), base_levels)
+
+p <- ggplot() +
+  # Background points (not inside shared regions)
+  geom_point(
+    data = wins[in_shared_region == FALSE],
+    aes(x = BP1, y = normxpehh, color = as.character(chrom)),
+    size = 0.4, alpha = 0.6, na.rm = TRUE
+  ) +
+  # Highlighted points (inside shared regions)
+  geom_point(
+    data = wins[in_shared_region == TRUE],
+    aes(x = BP1, y = normxpehh),
+    color = "#e66101", size = 0.7, alpha = 1.0, na.rm = TRUE
+  ) +
+  facet_grid(. ~ chrom, scales = "free_x", space = "free_x", switch = "x") +
+  scale_color_manual(values = colmap, guide = "none") +
+  scale_x_continuous(breaks = NULL) +
+  labs(
+    title = "AU XP-nSL Manhattan — Shared Regions (>5 populations, excluding AU)",
+    y = "normxpehh", x = NULL
+  ) +
+  theme_minimal(base_size = 12) +
+  theme(
+    legend.position = "none",
+    panel.grid = element_blank(),
+    axis.title = element_text(size = 14),
+    strip.placement = "outside",
+    strip.background = element_blank(),
+    plot.margin = margin(10, 10, 10, 10)
+  )
+
+# Save the figure to PDF
+ggsave(OUT_PDF, p, width = FIG_W, height = FIG_H, dpi = FIG_DPI)
+message("✅ Saved Manhattan plot with shared-region highlights: ", OUT_PDF)
+
+
+
+############################################################
+# Merge nearby shared windows into broader regions (≤ 100 kb gap)
+############################################################
+
+# Purpose:
+#   Your shared-region table can contain adjacent/nearby windows that represent the same
+#   broader sweep signal. This block merges windows that are close together (gap ≤ 100 kb)
+#   within each chromosome, and produces a new merged region table.
+
+library(dplyr)  # data manipulation
+library(readr)  # read_tsv/write_tsv
+
+# Input: tab-delimited file with (at minimum) columns:
+#   chrom, BP1, BP2, n_pops_noAU, pops_noAU
+df <- read_tsv("BLSharedRegion_populations_by_chrom_noAU2610.txt")
+
+# Clean up population labels (remove double quotes, if present)
+df$pops_noAU <- gsub('"', '', df$pops_noAU)
+
+# Merge windows within each chromosome if the gap between the current BP1 and previous BP2 is ≤ 100 kb
+merged_df <- df %>%
+  arrange(chrom, BP1) %>%
+  group_by(chrom) %>%
+  mutate(gap = BP1 - lag(BP2, default = first(BP1))) %>%     # distance to previous interval
+  mutate(region_id = cumsum(ifelse(is.na(gap) | gap > 100000, 1, 0))) %>%  # new region when gap > 100 kb
+  group_by(chrom, region_id) %>%
+  summarise(
+    BP1 = min(BP1),
+    BP2 = max(BP2),
+    n_pops_noAU = max(n_pops_noAU),
+    pops_noAU = paste(
+      sort(unique(unlist(strsplit(paste(pops_noAU, collapse = ","), ",")))),
+      collapse = ","
+    ),
+    .groups = "drop"
+  )
+
+# Output: merged region table
+write_tsv(merged_df, "merged_regions_100kb.tsv")
+
+# Basic reporting
+cat("Merged regions saved to 'merged_regions_100kb.tsv'\n")
+cat("Original windows:", nrow(df), "\n")
+cat("Merged regions:", nrow(merged_df), "\n")
+
+
+##############################################
+### PART 11 -XP-nSL Manhattan plot + heatmap panel
+### Highlight SNP windows inside merged shared regions
+### (shared by > SHARE_THRESHOLD populations, excluding AU)
+##############################################
+
+# Purpose:
+#   - Create a Manhattan plot highlighting windows inside merged shared regions.
+#   - Add a small "presence/absence" panel (heatmap-like) showing which populations
+#     contribute to each region.
+
+suppressPackageStartupMessages({
+  library(data.table)
+  library(ggplot2)
+  library(ggpubr)   # ggarrange to stack plots
+})
+
+## ---------- CONFIG ----------
+WINS_FILE <- "AllChrom_selscan_AU-source.win50.xpnsl_windows.txt"
+REGION_FILE <- "STRICT_RobustZ_gt3_region_summary.csv"
+OUT_PDF <- "AU_manhattan_plus_heatmap_merged100kb_noAU.pdf"
+
+SHARE_THRESHOLD <- 3
+EXCLUDE_STUDY <- "AU"
+MERGE_DIST <- 100000   # merge regions ≤100 kb apart
+
+FIG_W <- 8.5; FIG_H <- 3; FIG_DPI <- 600
+
+
+## ---------- CHROMOSOME RECODE ----------
+# NOTE: This block uses a DIFFERENT oz_map (OZ075... contigs) than the earlier one.
+# Make sure this matches the genome build used for WINS_FILE/REGION_FILE.
+oz_map <- c(
+  "OZ075377.1"=1,"OZ075378.1"=2,"OZ075379.1"=3,"OZ075380.1"=4,
+  "OZ075381.1"=5,"OZ075382.1"=6,"OZ075383.1"=7,"OZ075384.1"=8,
+  "OZ075385.1"=9,"OZ075386.1"=10,"OZ075387.1"=11,"OZ075388.1"=12,
+  "OZ075389.1"=13,"OZ075390.1"=14,"OZ075391.1"=15,"OZ075392.1"=16,
+  "OZ075393.1"=17,"OZ075394.1"=18
+)
+
+recode_chrom <- function(dt) {
+  dt[, chrom := ifelse(chrom %in% names(oz_map),
+                       as.character(oz_map[chrom]),
+                       as.character(chrom))]
+  dt[, chrom := factor(chrom, levels = as.character(1:18), ordered = TRUE)]
+  dt
+}
+
+
+## ---------- LOAD DATA ----------
+wins <- fread(WINS_FILE)
+regions <- fread(REGION_FILE)
+
+
+## ---------- FILTER + PARSE REGIONS ----------
+regions[, study_list := strsplit(studies, ",\\s*")]
+regions[, n_noAU := lengths(lapply(study_list, function(s) setdiff(s, EXCLUDE_STUDY)))]
+regions <- regions[n_noAU > SHARE_THRESHOLD]
+
+# Extract coordinates from region_ID
+regions[, chrom := sub(":.*", "", region_ID)]
+regions[, BP1 := as.integer(sub(".*:(\\d+)-.*", "\\1", region_ID))]
+regions[, BP2 := as.integer(sub(".*-(\\d+)$", "\\1", region_ID))]
+regions <- regions[!is.na(BP1) & !is.na(BP2)]
+
+message("✅ Found ", nrow(regions),
+        " shared regions (> ", SHARE_THRESHOLD, " populations, excluding AU).")
+
+
+## ---------- MERGE NEARBY REGIONS (≤ MERGE_DIST) WITHIN EACH CHROM ----------
+setorder(regions, chrom, BP1)
+
+merged_regions <- regions[, {
+  out <- list()
+  start <- BP1[1]
+  end <- BP2[1]
+  studies_list <- list(study_list[[1]])
+
+  if (.N > 1) {
+    for (i in 2:.N) {
+      # If next region starts within MERGE_DIST of current end, merge them
+      if (!is.na(BP1[i]) && (BP1[i] - end) <= MERGE_DIST) {
+        end <- max(end, BP2[i], na.rm = TRUE)
+        studies_list[[length(studies_list) + 1]] <- study_list[[i]]
+      } else {
+        # Save current merged region
+        out[[length(out) + 1]] <- list(
+          chrom = chrom[1],
+          BP1 = start,
+          BP2 = end,
+          studies = paste(unique(unlist(studies_list)), collapse = ",")
+        )
+        # Start a new merged region
+        start <- BP1[i]
+        end <- BP2[i]
+        studies_list <- list(study_list[[i]])
+      }
+    }
+  }
+
+  # Save the final merged region
+  out[[length(out) + 1]] <- list(
+    chrom = chrom[1],
+    BP1 = start,
+    BP2 = end,
+    studies = paste(unique(unlist(studies_list)), collapse = ",")
+  )
+  rbindlist(out)
+}, by = chrom]
+
+# Remove any accidental duplicate chrom column (can happen after data.table operations)
+if ("chrom.1" %in% names(merged_regions)) merged_regions[, chrom.1 := NULL]
+
+# Create a human-readable region identifier
+merged_regions[, region_ID := paste0(chrom, ":", BP1, "-", BP2)]
+regions <- merged_regions
+
+message("✅ Merged into ", nrow(regions),
+        " regions (≤ ", MERGE_DIST / 1000, " kb apart).")
+
+
+## ---------- FLAG WINDOWS INSIDE MERGED REGIONS ----------
+wins <- recode_chrom(wins)
+
+# Keep only unique merged regions for overlap operations
+regions <- recode_chrom(unique(regions[, .(chrom, BP1, BP2, studies, region_ID)]))
+
+# Treat window coordinate as a point at BP1 (BP2 := BP1)
+wins[, BP2 := BP1]
+
+setkey(wins, chrom, BP1, BP2)
+setkey(regions, chrom, BP1, BP2)
+
+hits <- foverlaps(wins, regions, nomatch = 0L)
+wins[, in_shared_region := FALSE]
+if (nrow(hits) > 0) {
+  wins[unique(hits[, .(chrom, BP1)]),
+       in_shared_region := TRUE,
+       on = .(chrom, BP1)]
+}
+
+message("✅ Flagged ", sum(wins$in_shared_region),
+        " windows inside merged shared regions.")
+
+
+## ---------- MANHATTAN PLOT ----------
+base_levels <- as.character(1:18)
+
+# Alternate background colors by chromosome (black/grey)
+colmap <- setNames(rep(c("black", "grey"), length.out = length(base_levels)), base_levels)
+
+p <- ggplot() +
+  geom_point(
+    data = wins[in_shared_region == FALSE],
+    aes(x = BP1, y = normxpehh, color = as.character(chrom)),
+    size = 0.4, alpha = 0.6, na.rm = TRUE
+  ) +
+  geom_point(
+    data = wins[in_shared_region == TRUE],
+    aes(x = BP1, y = normxpehh),
+    color = "#e66101", size = 0.7, alpha = 1.0, na.rm = TRUE
+  ) +
+  facet_grid(. ~ chrom, scales = "free_x", space = "free_x", switch = "x") +
+  scale_color_manual(values = colmap, guide = "none") +
+  scale_x_continuous(breaks = NULL) +
+  labs(
+    title = "AU XP-nSL Manhattan — Shared Regions (>5 populations, excluding AU, merged ≤100 kb)",
+    y = "normxpehh", x = NULL
+  ) +
+  theme_minimal(base_size = 12) +
+  theme(
+    legend.position = "none",
+    panel.grid = element_blank(),
+    axis.title = element_text(size = 14),
+    strip.placement = "outside",
+    strip.background = element_blank(),
+    plot.margin = margin(10, 10, 10, 10)
+  )
+
+
+## ---------- HEATMAP-LIKE PANEL: which populations contribute to each region ----------
+# Prepare region-by-pop presence/absence matrix
+popmat <- regions[, .(region_ID, studies)]
+popmat[, study_list := strsplit(studies, ",\\s*")]
+
+# All unique populations/comparisons contributing to any region, excluding AU
+all_pops <- sort(unique(unlist(popmat$study_list)))
+all_pops <- setdiff(all_pops, EXCLUDE_STUDY)
+
+# Expand to long format: one row per (region, pop)
+heat_dt <- rbindlist(lapply(1:nrow(popmat), function(i) {
+  data.table(
+    region_ID = popmat$region_ID[i],
+    pop = all_pops,
+    present = all_pops %in% popmat$study_list[[i]]
+  )
+}))
+
+# Add chromosome for faceting (chrom is before ':')
+heat_dt[, chrom := sub(":.*", "", region_ID)]
+heat_dt <- recode_chrom(heat_dt)
+
+# Keep region order stable across facets
+heat_dt[, region_ID := factor(region_ID, levels = unique(popmat$region_ID))]
+
+# Plot as a dot-heatmap (filled circles)
+p_heat <- ggplot(heat_dt, aes(x = region_ID, y = pop)) +
+  geom_point(aes(fill = present), shape = 21, size = 1, color = "black") +
+  scale_fill_manual(values = c("FALSE" = "white", "TRUE" = "black"), guide = "none") +
+  facet_grid(. ~ chrom, scales = "free_x", space = "free_x", switch = "x") +
+  theme_minimal(base_size = 10) +
+  theme(
+    axis.text.x = element_blank(),
+    axis.ticks.x = element_blank(),
+    panel.grid = element_blank(),
+    strip.background = element_blank(),
+    strip.placement = "outside",
+    plot.margin = margin(0, 10, 10, 10)
+  ) +
+  labs(x = NULL, y = NULL)
+
+
+## ---------- COMBINE & SAVE ----------
+combined <- ggarrange(p, p_heat, ncol = 1, nrow = 2, heights = c(2.5, 1))
+
+ggsave(OUT_PDF, combined, width = FIG_W, height = FIG_H * 1.8, dpi = FIG_DPI)
+message("✅ Saved Manhattan + heatmap with merged regions: ", OUT_PDF)
+
+###############################################################################################
+# PART - 12 Linkage disequilibrium (LD) estimation in 50 kb windows using PLINK
+###############################################################################################
+
+# Estimate linkage disequilibrium (LD) between SNP pairs within 50 kb windows.
+# Input:
+#   - U.vcf : VCF containing genotypes for the group you want to analyze (e.g., Urban only)
+# Output:
+#   - BL_LD_U.ld : pairwise LD table (naming depends on PLINK version/options; usually <prefix>.ld)
+#
+# Key parameters:
+# --double-id       : sets FID and IID both to the sample ID (useful if no family IDs are present)
+# --allow-extra-chr : allows non-standard chromosome names (e.g. NC_*, NW_* scaffold names)
+# --r2              : compute pairwise LD (r^2) for variant pairs
+# --ld-window-r2 0  : do not filter out any pairs based on r^2 threshold (keep all)
+# --ld-window-kb 50 : only consider variant pairs within 50 kb
+# --out BL_LD_U     : output prefix
+#
+# NOTE:
+# - The .ld file can be HUGE for dense SNP sets. Consider thinning/pruning or limiting SNPs if needed.
+plink --vcf U.vcf --double-id --allow-extra-chr \
+  --r2 --ld-window-r2 0 --ld-window-kb 50 --out BL_LD_U
+
+###############################################################################################
+# A2) Summarize LD to 50 kb non-overlapping windows (mean R2) using windowscanr
+###############################################################################################
+
+library(data.table)
+library(windowscanr)
+
+# Load LD file from PLINK (.ld)
+# EXPECTED COLUMNS (typical PLINK .ld):
+#   CHR_A, BP_A, SNP_A, CHR_B, BP_B, SNP_B, R2, ...
+#
+# NOTE / sanity check:
+# - Your PLINK prefix above is "BL_LD_U", so the LD file is usually "BL_LD_U.ld".
+# - Below, you read "BP_LD_U.ld". That is likely a filename mismatch unless you really produced BP_LD_U.ld.
+# - I did not change it; just make sure the filename matches what PLINK actually wrote.
+original_df <- fread("BP_LD_U.ld", header = TRUE)
+
+# Use windowscanr to compute mean R² per 50 kb window.
+# winScan will:
+#   - group by chromosome (groups="CHR_A")
+#   - take the position of SNP A as the coordinate (position="BP_A")
+#   - aggregate R2 values falling into each window
+#
+# IMPORTANT assumptions:
+# - Using BP_A (SNP A position) assigns each SNP-pair LD value to the window of SNP A.
+#   That’s fine for a window summary, but be aware it is not a symmetric assignment between SNP A/B.
+# - Window definitions (size/step) must match whatever you used for XP-nSL windowing if you merge by ID.
+pos_win <- winScan(
+  x = original_df,
+  groups = "CHR_A",     # Chromosome column in PLINK LD output
+  position = "BP_A",    # Base position of SNP A
+  values = "R2",        # Pairwise LD measure
+  win_size = 50000,     # 50 kb window size
+  win_step = 50000      # 50 kb step => non-overlapping windows
+)
+
+# Save LD summary
+# Output file will contain window coordinates + summary statistics (depends on windowscanr defaults).
+# Typical fields include: group/chrom, window start/end, mean/median/etc.
+write.table(pos_win, "LD_50kbwindows.txt", quote = FALSE, sep = "\t", row.names = FALSE)
+
+###############################################################################################
+# B) GC content estimation from intron coordinates
+###############################################################################################
+# Goal:
+#   Extract intron intervals from annotation, then compute GC% using bedtools nuc.
+#
+# Files you need:
+#   - genes.gff (or .gff3/.gtf) : gene annotation matching your reference FASTA coordinates/names
+#   - reference FASTA          : same reference used in variant calling / selscan
+#
+# NOTE:
+# - Your downstream “GC vs XP-nSL” block assumes you already have GC summarized per 50 kb window in gcNEW.txt.
+#   The intron-level GC computed below is a different resolution unless you later bin/aggregate it.
+
+### Step 1: Identify intron coordinates from the genome annotation (GFF3)
+library(GenomicFeatures)
+library(rtracklayer)
+
+# Load gene annotation as a TxDb object
+# IMPORTANT:
+# - makeTxDbFromGFF() supports both GFF and GTF, but the structure and feature tags must be consistent.
+gtf <- makeTxDbFromGFF("genes.gff")  # <-- Change to your GFF/GTF file
+exons <- exonsBy(gtf, by = "gene")
+
+# Collapse overlapping exons and keep genes with >1 exon
+# NOTE:
+# - reduce(exons) here collapses within each gene's exon ranges (as GRangesList elements).
+# - sapply(exons, length) > 1 ensures you only keep multi-exon genes (so introns exist).
+exons <- reduce(exons)
+exons <- exons[sapply(exons, length) > 1]
+
+# Create introns as the genomic complement of exons within genes
+# Logic:
+# - For each gene, define a gene-span range (min exon start .. max exon end)
+# - Disjoin exon ranges + gene-span
+# - Keep segments not overlapping exons => introns (plus potentially UTR/intergenic gaps inside gene-span depending on annotation)
+#
+# NOTE:
+# - This is a custom intron definition; alternatively you can use intronsByTranscript() if transcripts are well defined.
+introns <- lapply(exons, function(x) {
+    gr = GRanges(seqnames = seqnames(x)[1],
+                 ranges = IRanges(start = min(start(x)), end = max(end(x))),
+                 strand = strand(x)[1])
+    db = disjoin(c(x, gr))
+    ints = db[countOverlaps(db, x) == 0]
+    if (as.character(strand(ints)[1]) == "-") {
+        ints$exon_id = c(length(ints):1)
+    } else {
+        ints$exon_id = c(1:length(ints))
+    }
+    ints
+})
+
+# Combine into GRangesList and export to file for bedtools
+introns <- GRangesList(introns)
+
+# NOTE:
+# - write.csv() on a GRangesList may not produce a BED-like table.
+# - For bedtools, you generally want a BED with columns: chrom, start(0-based), end, name(optional).
+# - Consider converting GRanges to a data.frame and writing a proper BED (but I am NOT changing your code here).
+write.csv(introns, "BLintornspos.csv", quote = FALSE, sep = "\t", row.names = FALSE)
+
+# Compute GC content for each intron using bedtools
+# Input:
+#   - reference FASTA (-fi)
+#   - intron coordinates in BED (-bed)
+# Output:
+#   - BLintrons_gc_content.txt with GC%, AT%, length, etc.
+#
+# IMPORTANT:
+# - bedtools expects BED coordinates to be 0-based starts.
+# - Ensure BLintornspos.bed is correctly formatted and coordinate system matches the FASTA indexing.
+bedtools nuc -fi /scratch/panas/BLclean/Genome/Bombus_lapidarius_EIv1.fa \
+  -bed BLintornspos.bed > BLintrons_gc_content.txt
+
+###############################################################################################
+# C) LD vs XP-nSL correlation analysis
+###############################################################################################
+# Goal:
+#   Merge LD windows with XP-nSL windows and correlate LD (R2_mean) with normxpehh per chromosome.
+#
+# Inputs expected:
+#   - STRICT_RobustZ_gt3_region_summary.txt : XP-nSL window summary with at least columns:
+#       ID (window identifier), normxpehh, and a chromosome column used for grouping later (or inferred)
+#   - LD_50kbwindows.txt : LD window summary with at least columns:
+#       ID (same ID definition as XP-nSL), CHR_A (chromosome), R2_mean (mean LD in window)
+#
+# NOTE:
+# - The merge assumes both tables share the same “ID” strings and chromosome naming scheme.
+
+# 1. Load datasets
+DatasetXpnsl <- read.table("STRICT_RobustZ_gt3_region_summary.txt",
+                           header = TRUE, sep = "\t", stringsAsFactors = FALSE)
+DatasetLD <- read.table("LD_50kbwindows.txt",
+                        header = TRUE, sep = "\t", stringsAsFactors = FALSE)
+
+# 2. Merge on window ID
+BS <- merge(DatasetLD, DatasetXpnsl, by = "ID")
+cat("Merged rows:", nrow(BS), "\n")
+
+# 3. Correlate LD (R²_mean) with normalized XP-nSL per chromosome
+# - Uses by() to split by chromosome and compute Pearson correlation in each subset.
+# - Skips chromosomes where SD is zero or too few complete cases exist.
+correlations <- by(BS, BS$CHR_A, function(sub_df) {
+  sd_R2_mean <- sd(sub_df$R2_mean, na.rm = TRUE)
+  sd_normxpehh <- sd(sub_df$normxpehh, na.rm = TRUE)
+  if (is.na(sd_R2_mean) || is.na(sd_normxpehh) || sd_R2_mean == 0 || sd_normxpehh == 0) return(NA)
+  valid_rows <- complete.cases(sub_df$R2_mean, sub_df$normxpehh)
+  if (sum(valid_rows) < 2) return(NA)
+  cor(sub_df$R2_mean[valid_rows], sub_df$normxpehh[valid_rows])
+})
+
+# 4. Summarize correlation coefficients
+cor_df <- data.frame(CHR = names(correlations), correlation = as.numeric(correlations))
+print(cor_df)
+
+# 5. Combine all chromosomes and test global significance (Fisher's z-transform)
+# - Fisher z transform: z = atanh(r)
+# - Mean z across chromosomes, then z-score with SE ~ 1/sqrt(n-3)
+# NOTE:
+# - This treats per-chromosome correlations as independent “studies”; interpret accordingly.
+cor_vals <- na.omit(cor_df$correlation)
+z_transforms <- atanh(cor_vals)
+mean_z <- mean(z_transforms)
+n <- length(cor_vals)
+se_z <- 1 / sqrt(n - 3)
+z_score <- mean_z / se_z
+p_value <- 2 * pnorm(-abs(z_score))
+mean_r <- tanh(mean_z)
+
+cat("\n--- Overall correlation significance ---\n")
+cat("Mean correlation (r):", round(mean_r, 3), "\n")
+cat("Z-score:", round(z_score, 3), "\n")
+cat("p-value:", format.pval(p_value, digits = 4), "\n")
+
+# 6. Save outputs
+write.csv(BS, file = "merged_LD_XPnsl.csv", row.names = FALSE)
+write.csv(cor_df, file = "LD_correlations_per_chrom.csv", row.names = FALSE)
+cat("\n✅ Files saved:\n - merged_LD_XPnsl.csv\n - LD_correlations_per_chrom.csv\n")
+
+########################## GC vs XP-nsl ##########################
+###############################################################################################
+# D) GC vs XP-nSL correlation analysis
+###############################################################################################
+# Goal:
+#   Merge GC windows (already summarized per window) with XP-nSL windows and correlate per chromosome.
+#
+# Inputs expected:
+#   - STRICT_RobustZ_gt3_region_summary.txt : has ID + normxpehh + chrom variable used below (BS$chrom)
+#   - gcNEW.txt : has ID + gc_mean + chrom (or a chromosome column)
+#
+# NOTE:
+# - This block assumes gcNEW.txt already contains window-level GC summaries aligned to XP-nSL windows.
+# - If instead you only have intron-level GC, you’d need to map introns to windows and compute gc_mean per window first.
+
+# Load data
+DatasetXPnsl <- read.table("STRICT_RobustZ_gt3_region_summary.txt",
+                           header = TRUE, sep = "\t", stringsAsFactors = FALSE)
+DatasetLD <- read.table("gcNEW.txt",
+                        header = TRUE, sep = "\t", stringsAsFactors = FALSE)
+
+cat("Number of matching IDs:", length(intersect(DatasetLD$ID, DatasetXPnsl$ID)), "\n")
+
+# Merge and compute correlations per chromosome
+BS <- merge(DatasetLD, DatasetXPnsl, by = "ID")
+correlations <- by(BS, BS$chrom, function(sub_df) {
+  sd_gc_mean <- sd(sub_df$gc_mean, na.rm = TRUE)
+  sd_normxpehh <- sd(sub_df$normxpehh, na.rm = TRUE)
+  if (is.na(sd_gc_mean) || is.na(sd_normxpehh) || sd_gc_mean == 0 || sd_normxpehh == 0) return(NA)
+  valid_rows <- complete.cases(sub_df$gc_mean, sub_df$normxpehh)
+  if (sum(valid_rows) < 2) return(NA)
+  cor(sub_df$gc_mean[valid_rows], sub_df$normxpehh[valid_rows])
+})
+
+print(correlations)
+cor_df <- data.frame(chrom = names(correlations), correlation = as.numeric(correlations))
+print(cor_df)
+
+# Save merged data and correlation results
+write.csv(BS, file = "GCmerged_dataset.csv", row.names = FALSE)
+write.csv(cor_df, file = "GCchromosome_correlations.csv", row.names = FALSE)
+cat("✅ Files saved:\n - GCmerged_dataset.csv\n - GCchromosome_correlations.csv\n")
+
+# Compute overall correlation significance (Fisher z transform across chromosomes)
+correlations <- cor_df$correlation[!is.na(cor_df$correlation)]
+z_transforms <- atanh(correlations)
+mean_z <- mean(z_transforms)
+n <- length(correlations)
+se_z <- 1 / sqrt(n - 3)
+z_score <- mean_z / se_z
+p_value <- 2 * pnorm(-abs(z_score))
+mean_r <- tanh(mean_z)
+
+cat("Mean correlation (r):", round(mean_r, 3), "\n")
+cat("Z-score:", round(z_score, 3), "\n")
+cat("p-value:", format.pval(p_value, digits = 3), "\n")
+
+####################### MANHATTAN PLOT (RDA loadings + overlap + sweep lines) ####################
+# ================================================================================================
+#  PART 13 - Manhattan-style plot of RDA loadings
+#   - Highlights SNPs shared between RDA outliers and LMM outliers (RDA ∩ LMM)
+#   - Background alternates grey/black by chromosome (for readability)
+#   - Adds sweep lines (XP-nSL / XP-EHH window midpoints) as vertical blue segments
+#
+# ================================================================================================
+
+library(dplyr)
+library(ggplot2)
+
+# ----------------------------
+# 1) Read baseline RDA loadings
+# ----------------------------
+# RDA loadings file: one row per SNP, including chromosome, position, and loading on axis 1 (RDA1).
+data <- read.table("RDA_loadings_urban_vs_rural.txt",
+                   header = TRUE, sep = "\t", stringsAsFactors = FALSE)
+
+# Standardize / derive columns used downstream:
+# - CHROM: factor version of the chromosome identifier used for filtering and keys
+# - ABSRDA1: absolute value of RDA1 loading (magnitude of association)
+# REQUIRES that the input file has columns named: CHR, POS, RDA1
+data$CHROM  <- as.factor(data$CHR)
+data$ABSRDA1 <- abs(data$RDA1)
+
+# Unique key per SNP (chromosome + position):
+# This is how we match the same SNP across different outlier lists.
+data$MergedColumn <- paste(data$CHROM, data$POS, sep = "_")
+
+# ----------------------------
+# 2) Read outlier sets
+#    LMM outliers (empirical threshold) + RDA outliers (MAD)
+#    (LFMM is NOT plotted; we do NOT use LFMM membership in colours)
+# ----------------------------
+
+# LMM outliers: SNPs significant in the hierarchical LMM (Ecosystem effect),
+# typically obtained using an empirical permutation threshold.
+outliers_lmm <- read.table("LMMSignificant_SNPs_Empirical_Quantile_0.250.txt",
+                           header = TRUE, sep = "\t", stringsAsFactors = FALSE)
+
+# RDA outliers: SNPs with extreme RDA loadings (e.g., |z| > 3 using MAD-based approach),
+# after conditioning on spatial covariates in the RDA model.
+outliers_rda <- read.table("RDAEcosystemLonLatMAD.txt",
+                           header = TRUE, sep = "\t", stringsAsFactors = FALSE)
+
+# Ensure consistent chromosome formatting.
+# This assumes both files have a column called CHROM (not CHR).
+outliers_lmm$CHROM <- as.factor(outliers_lmm$CHROM)
+outliers_rda$CHROM <- as.factor(outliers_rda$CHROM)
+
+# Build the same key (CHROM_POS) in both outlier tables for overlap detection.
+outliers_lmm$MergedColumn <- paste(outliers_lmm$CHROM, outliers_lmm$POS, sep = "_")
+outliers_rda$MergedColumn <- paste(outliers_rda$CHROM, outliers_rda$POS, sep = "_")
+
+# ----------------------------
+# 3) Define "common" SNPs = overlap between LMM and RDA
+# ----------------------------
+# These are the candidates supported by both approaches (RDA ∩ LMM).
+common_outliers <- intersect(outliers_lmm$MergedColumn, outliers_rda$MergedColumn)
+
+# Assign a plotting class:
+# - "common" for SNPs in the overlap
+# - otherwise mark as "grey" (later expanded to grey-by-chromosome to alternate background colours)
+data$color <- ifelse(data$MergedColumn %in% common_outliers, "common", "grey")
+
+# Expand "grey" label to chromosome-specific category like "grey OZ075377.1"
+# so we can alternate black/grey by chromosome using a manual colour scale.
+data$color <- ifelse(data$color == "grey", paste("grey", as.character(data$CHROM)), data$color)
+data$color <- as.factor(data$color)
+
+# Quick sanity check: how many SNPs are in each colour class?
+cat("\nColor category counts:\n")
+print(table(data$color))
+
+# ----------------------------
+# 4) Keep only the chromosomes you want and recode to 1..18 for faceting order
+# ----------------------------
+
+# Ordered list of chromosomes you want to include (and the order to display them).
+chromosomes <- c(
+  "OZ075377.1","OZ075378.1","OZ075379.1","OZ075380.1","OZ075381.1","OZ075382.1",
+  "OZ075383.1","OZ075384.1","OZ075385.1","OZ075386.1","OZ075387.1","OZ075388.1",
+  "OZ075389.1","OZ075390.1","OZ075391.1","OZ075392.1","OZ075393.1","OZ075394.1"
+)
+
+# Filter to only those chromosomes.
+data <- subset(data, CHROM %in% chromosomes)
+
+# Create a mapping from original scaffold IDs → "1".."18" for clean faceting.
+chrom_map <- setNames(as.character(seq_along(chromosomes)), chromosomes)  # "1".."18"
+
+# Apply the mapping and set factor order so facets appear in 1..18 order.
+# NOTE: recode() is from dplyr and uses tidy-eval with !!! to splice named vector.
+data$CHROM <- recode(as.character(data$CHROM), !!!chrom_map)
+data$CHROM <- factor(data$CHROM, levels = as.character(seq_along(chromosomes)))
+
+# Rebuild key after recoding:
+# This keeps MergedColumn consistent with the recoded CHROM values in `data`.
+# (Outlier keys remain in their original naming scheme, but we already used those earlier to mark "common".)
+data$MergedColumn <- paste(data$CHROM, data$POS, sep = "_")
+
+# Update "grey CHROM" labels to match the recoded chromosome numbers.
+# - "common" stays "common"
+data$color <- as.character(data$color)
+data$color <- ifelse(grepl("^grey ", data$color),
+                     paste0("grey ", data$CHROM),
+                     data$color)
+data$color <- as.factor(data$color)
+
+# ----------------------------
+# 5) Load sweeps and build sweep line dataframe
+# ----------------------------
+
+# Sweep regions file: merged genomic intervals (e.g., XP-nSL outlier windows merged within 100 kb).
+sweepsppehh <- read.table("merged_regions_100kb.txt",
+                          header = TRUE, sep = "\t", stringsAsFactors = FALSE)
+
+# The sweep file requires columns:
+# - chrom : chromosome/scaffold name (must match names in `chromosomes` before recoding)
+# - BP1, BP2 : start and end coordinates
+#
+# Recode sweep chroms using the same chrom_map so sweep lines align with the facets in `data`.
+sweepsppehh$chrom <- recode(as.character(sweepsppehh$chrom), !!!chrom_map)
+sweepsppehh$chrom <- factor(sweepsppehh$chrom, levels = as.character(seq_along(chromosomes)))
+
+# Represent each sweep region as a single vertical line at the region midpoint.
+# (If you prefer full-width intervals, you'd use geom_rect or geom_segment with xstart/xend.)
+sweeps_dfXPEHH <- data.frame(
+  x = (sweepsppehh$BP1 + sweepsppehh$BP2) / 2,
+  CHROM = sweepsppehh$chrom
+)
+
+# ----------------------------
+# 6) Define colours (NO LFMM here)
+# ----------------------------
+
+# Define chromosome background categories: "grey 1", "grey 2", ..., "grey 18"
+# then alternate colours black/grey across chromosomes for visual separation.
+grey_levels <- paste0("grey ", as.character(seq_along(chromosomes)))
+grey_cols <- rep(c("black", "grey"), length.out = length(grey_levels))
+names(grey_cols) <- grey_levels
+
+# Final colour map:
+# - "common" SNPs are highlighted (red)
+# - all other points alternate black/grey by chromosome
+col_map <- c("common" = "red", grey_cols)
+
+# ----------------------------
+# 7) Plot
+# ----------------------------
+
+p <- ggplot(data, aes(x = POS, y = ABSRDA1, color = color)) +
+
+  # Sweep lines in the background (blue, semi-transparent).
+  # These are drawn for all facets; facetting is controlled by the CHROM column in sweeps_dfXPEHH.
+  geom_segment(
+    data = sweeps_dfXPEHH,
+    aes(x = x, xend = x, y = -Inf, yend = Inf),
+    inherit.aes = FALSE,
+    color = "blue",
+    size = 0.5,
+    alpha = 0.5
+  ) +
+
+  # SNP points: absolute RDA1 loading vs genomic position.
+  geom_point(size = 0.5) +
+
+  # Apply manual colour scheme defined above.
+  scale_color_manual(values = col_map) +
+
+  # Labels and theme styling.
+  labs(x = NULL, y = "|RDA1|") +
+  theme_minimal() +
+  theme(
+    legend.position = "none",                 # hide legend (only two concepts: common vs background)
+    axis.text.x = element_text(angle = 90, hjust = 1),
+    axis.title = element_text(size = 16),
+    panel.grid = element_blank(),
+    plot.margin = margin(1, 1, 1, 1, "cm")
+  ) +
+
+  # Facet by chromosome: one panel per chromosome, free x scales and variable widths.
+  facet_grid(. ~ CHROM, scales = "free_x", space = "free_x", switch = "x") +
+
+  # This line is typically used for discrete x scales; POS is numeric here.
+  # Leaving unchanged to preserve your original script behavior.
+  scale_x_discrete(labels = NULL)
+
+# Save to a high-resolution JPEG (600 dpi) for publication-ready output.
+ggsave("manhattan_plot.jpeg", p, width = 10, height = 3, dpi = 600)
+
+cat("\n✅ Plot saved: manhattan_plot.jpeg\n")

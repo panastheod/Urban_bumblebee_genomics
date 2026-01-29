@@ -1,0 +1,327 @@
+############################################################
+# Script: 04_population_divergence_and_structure.txt
+#
+# Purpose:
+#   Run population divergence and population structure analyses
+#   from a structure-ready VCF dataset.
+#
+# Contents:
+#   A) Pairwise FST with bootstrap confidence intervals (StAMPP)
+#   B) Isolation-by-distance (IBD): Mantel test + scatter plot
+#   C) Population structure (LEA / sNMF)
+#   D) Population structure (adegenet / DAPC)
+#
+# Expected inputs:
+#   - Structure-ready VCF (after population-specific HWE filtering and LD pruning)
+#   - Population map file (tab-delimited): Ind <tab> Pop
+#   - For IBD: a long FST table + a coordinate table (Pop, Lon, Lat)
+#
+# Outputs (default names can be edited below):
+#   - pairwise_Fst.csv
+#   - pairwise_Fst_pvalues.csv
+#   - pairwise_Fst_bootstraps.csv
+#   - IBD_FST_matrix.csv
+#   - IBD_GEO_matrix_km.csv
+#   - IBD_pairwise_long.csv
+#   - IBD_scatter.pdf
+#   - project_plot.pdf
+#   - DAPC_scatter.pdf
+#
+# Notes:
+#   - Run this file in an R session.
+#   - This is an annotated, GitHub-friendly version of your original code:
+#     the statistical logic is unchanged; paths are parameterized.
+############################################################
+
+
+############################################################
+# A) Population divergence: pairwise FST with CIs (StAMPP)
+############################################################
+
+suppressPackageStartupMessages({
+  library(vcfR)       # VCF import
+  library(adegenet)   # genlight container
+  library(StAMPP)     # FST + bootstrapping
+})
+
+# --- Inputs (edit these) ---
+vcf_path  <- "${VCF_STRUCTURE}"   # e.g., "filtered_for_structure.recode.vcf" or ".vcf.gz"
+popfile   <- "${POPMAP_FILE}"     # tab-delimited: Ind <tab> Pop
+
+# Read VCF and convert to genlight
+vcf <- read.vcfR(vcf_path)
+gl  <- vcfR2genlight(vcf)
+
+# Read population metadata (expects columns: Ind, Pop)
+pop.data <- read.table(popfile, sep = "\t", header = TRUE, stringsAsFactors = FALSE)
+
+# Match individuals in VCF/genlight with population file
+pop.data <- pop.data[match(indNames(gl), pop.data$Ind), ]
+
+# Assign populations
+pop(gl) <- as.factor(pop.data$Pop)
+
+# Convert genlight to matrix for StAMPP
+geno_matrix <- as.matrix(gl)
+samples     <- row.names(geno_matrix)
+pop_names   <- as.character(pop(gl))
+ploidy_vals <- ploidy(gl)
+
+# Convert allele counts to allele frequencies (diploid expected)
+geno_matrix <- geno_matrix * (1 / ploidy_vals)
+geno_matrix[is.na(geno_matrix)] <- NaN
+
+# Define StAMPP format and create StAMPP object
+format <- rep("freq", length(samples))
+geno_stampp <- as.data.frame(cbind(samples, pop_names, ploidy_vals, format, geno_matrix))
+geno <- stamppConvert(geno_stampp, type = "r")
+
+# Run pairwise FST with bootstrapping (locus resampling)
+fst <- stamppFst(geno, nboots = 100, percent = 95, nclusters = 1)
+
+# Save outputs for supplements
+write.csv(fst$Fsts,       "pairwise_Fst.csv",            row.names = TRUE)
+write.csv(fst$Pvalues,    "pairwise_Fst_pvalues.csv",    row.names = TRUE)
+write.csv(fst$Bootstraps, "pairwise_Fst_bootstraps.csv", row.names = TRUE)
+
+# Notes:
+# - Use the HWE-filtered + LD-pruned structure-ready VCF.
+# - `stamppConvert()` expects allele frequencies for diploid data.
+# - `stamppFst()` bootstraps loci to estimate confidence intervals.
+
+
+############################################################
+# B) Isolation by Distance (IBD): Mantel test + scatter
+############################################################
+
+suppressPackageStartupMessages({
+  library(readr)
+  library(dplyr)
+  library(vegan)
+  library(geosphere)
+  library(ggplot2)
+})
+
+# -------------------- USER OPTIONS --------------------
+# Input files
+fst_long_file <- "${FST_LONG_FILE}"   # long table: Population1, Population2, Fst
+env_file      <- "${ENV_COORD_FILE}"  # tab-delimited: Pop, Lon, Lat
+
+# Transform toggles
+do_linearize_fst <- TRUE   # TRUE = use Fst/(1-Fst); FALSE = raw FST
+do_log_geo       <- TRUE   # TRUE = log-transform geographic distance; FALSE = raw distances
+
+# Mantel correlogram params (if you later add correlograms)
+n_class     <- 30
+mult_method <- "bonferroni"  # "bonferroni", "holm", "fdr", ...
+
+# Output files
+out_fst_matrix_csv  <- "IBD_FST_matrix.csv"
+out_geo_matrix_csv  <- "IBD_GEO_matrix_km.csv"   # saved before any log-transform
+out_pairwise_csv    <- "IBD_pairwise_long.csv"
+out_plot_pdf        <- "IBD_scatter.pdf"
+out_correlog_pdf    <- "IBD_correlogram.pdf"     # placeholder (not generated below)
+
+# -------------------- LOAD & ALIGN --------------------
+fst_long <- read_csv(fst_long_file, show_col_types = FALSE) |>
+  transmute(Population1 = as.character(Population1),
+            Population2 = as.character(Population2),
+            Fst         = as.numeric(Fst))
+
+env <- read.delim(env_file, sep = "\t", header = TRUE, check.names = FALSE) |>
+  transmute(Pop = as.character(Pop),
+            Lon = as.numeric(Lon),
+            Lat = as.numeric(Lat)) |>
+  distinct(Pop, .keep_all = TRUE)
+
+# Overlapping pops, ordered
+pops <- sort(intersect(unique(c(fst_long$Population1, fst_long$Population2)), env$Pop))
+if (length(pops) < 3) stop("Fewer than 3 overlapping populations between files.")
+
+fst_long <- fst_long |> filter(Population1 %in% pops, Population2 %in% pops)
+
+env <- env |>
+  filter(Pop %in% pops) |>
+  arrange(match(Pop, pops))
+
+# -------------------- BUILD FST MATRIX --------------------
+fst_mat <- matrix(NA_real_, nrow = length(pops), ncol = length(pops),
+                  dimnames = list(pops, pops))
+
+for (i in seq_len(nrow(fst_long))) {
+  p1 <- fst_long$Population1[i]
+  p2 <- fst_long$Population2[i]
+  v  <- fst_long$Fst[i]
+  if (is.finite(v)) {
+    fst_mat[p1, p2] <- v
+    fst_mat[p2, p1] <- v
+  }
+}
+diag(fst_mat) <- 0
+
+# Optional: clamp negative FSTs to 0 (common practice for plotting/transforms)
+fst_mat[fst_mat < 0] <- 0
+
+# -------------------- GEO DISTANCE (great-circle km) --------------------
+coords <- as.matrix(env[, c("Lon", "Lat")])
+rownames(coords) <- env$Pop
+
+Dgeo_km <- distm(coords, fun = distHaversine) / 1000  # meters -> km
+rownames(Dgeo_km) <- colnames(Dgeo_km) <- env$Pop
+Dgeo_km <- Dgeo_km[pops, pops, drop = FALSE]
+diag(Dgeo_km) <- 0
+
+# -------------------- SAVE MATRICES (wide CSV) --------------------
+write.csv(fst_mat, out_fst_matrix_csv, row.names = TRUE)
+write.csv(Dgeo_km, out_geo_matrix_csv, row.names = TRUE)
+
+# -------------------- CHOOSE TRANSFORMS FOR ANALYSIS --------------------
+fst_for_test <- if (do_linearize_fst) {
+  x <- fst_mat / (1 - fst_mat)
+  diag(x) <- 0
+  x
+} else fst_mat
+
+geo_for_test <- if (do_log_geo) {
+  eps <- min(Dgeo_km[Dgeo_km > 0], na.rm = TRUE) / 2
+  eps <- if (is.finite(eps)) eps else 1e-6
+  x <- log(Dgeo_km + eps)
+  diag(x) <- 0
+  x
+} else Dgeo_km
+
+# Convert to 'dist' objects (Mantel requires dist)
+fst_dist <- as.dist(fst_for_test)
+geo_dist <- as.dist(geo_for_test)
+
+# -------------------- MANTEL TEST --------------------
+set.seed(123)
+mantel_res <- mantel(fst_dist, geo_dist, method = "pearson", permutations = 9999)
+cat("\n=== Mantel test ===\n")
+print(mantel_res)
+
+# -------------------- EXPORT PAIRWISE LONG & QUICK SCATTER --------------------
+pair_df <- data.frame(
+  Population1 = combn(pops, 2)[1, ],
+  Population2 = combn(pops, 2)[2, ],
+  Geo_km      = as.numeric(as.dist(Dgeo_km)),
+  Geo_used    = as.numeric(geo_dist),
+  FST_raw     = as.numeric(as.dist(fst_mat)),
+  FST_used    = as.numeric(fst_dist)
+)
+write.csv(pair_df, out_pairwise_csv, row.names = FALSE)
+
+# Scatter plot: FST_used vs Geo_km (km scale for interpretability)
+p <- ggplot(pair_df, aes(x = Geo_km, y = FST_used)) +
+  geom_point(alpha = 0.7) +
+  geom_smooth(method = "lm", color = "black") +
+  labs(x = "Geographic distance (km)",
+       y = if (do_linearize_fst) "Linearized FST" else "FST",
+       title = "Isolation by Distance") +
+  theme_bw(base_size = 13) +
+  theme(panel.grid = element_blank(), axis.text = element_text(color = "black"))
+
+ggsave(out_plot_pdf, p, height = 5, width = 5)
+
+cat("\nOutputs written:\n",
+    "- FST matrix: ", out_fst_matrix_csv,  "\n",
+    "- GEO matrix (km): ", out_geo_matrix_csv,  "\n",
+    "- Pairwise long table: ", out_pairwise_csv,  "\n",
+    "- Scatter plot: ", out_plot_pdf,  "\n")
+
+
+############################################################
+# C) Population structure: LEA (sNMF)
+############################################################
+
+suppressPackageStartupMessages({
+  library(LEA)
+})
+
+# Convert VCF to .geno (LEA input)
+# (Input VCF should be structure-ready)
+vcf2geno(vcf_path)
+
+# Run sNMF: test K from 1..19 with multiple replicates
+project <- snmf(
+  sub("\\.vcf(\\.gz)?$", ".geno", vcf_path),
+  K = 1:19,
+  entropy = TRUE,
+  repetitions = 10,
+  project = "new",
+  ploidy = 2
+)
+
+# Save cross-entropy plot
+pdf("project_plot.pdf", width = 7, height = 5, family = "serif")
+plot(project)
+dev.off()
+
+
+############################################################
+# D) Population structure: DAPC (adegenet)
+############################################################
+
+suppressPackageStartupMessages({
+  library(vcfR)
+  library(adegenet)
+  library(RColorBrewer)
+})
+
+# Load VCF (same structure-ready input)
+vcf <- read.vcfR(vcf_path)
+
+# Convert to genlight (diploid)
+gl  <- vcfR2genlight(vcf)
+ploidy(gl) <- 2
+
+# Load population metadata (tab-delimited: Ind, Pop)
+pop.data <- read.table(popfile, sep = "\t", header = TRUE, stringsAsFactors = FALSE)
+
+# Ensure popfile matches VCF sample order
+pop.data <- pop.data[match(indNames(gl), pop.data$Ind), ]
+stopifnot(all(indNames(gl) == pop.data$Ind))
+
+# Assign populations
+pop(gl) <- as.factor(pop.data$Pop)
+
+# 1) Explore K (optional): K-means clustering on PCs
+set.seed(1)
+grp <- find.clusters(gl, max.n.clust = 19)  # interactive PC choice; stores grp$grp
+
+# 2) Initial DAPC fit
+nind     <- nInd(gl)
+nmax     <- floor(nind / 3)         # adegenet rule-of-thumb
+init_pcs <- min(100, nmax)
+init_dfs <- min(10, length(levels(pop(gl))) - 1)
+
+dapc0 <- dapc(gl, n.pca = init_pcs, n.da = init_dfs)
+
+# 3) Optimize number of PCs (a-score)
+opt <- optim.a.score(dapc0)
+dapc_fit <- opt
+
+# 4) Plot DAPC
+pops_lev <- levels(pop(gl))
+ncol_p   <- length(pops_lev)
+
+cols <- brewer.pal(min(max(ncol_p, 3), 12), "Set3")
+cols <- rep(cols, length.out = ncol_p)
+names(cols) <- pops_lev
+
+pch_vec <- rep(19, ncol_p); names(pch_vec) <- pops_lev
+
+pdf("DAPC_scatter.pdf", width = 7, height = 6)
+scatter(
+  dapc_fit,
+  col = cols[pop(gl)],
+  pch = pch_vec[pop(gl)],
+  scree.pca = TRUE, posi.pca = "bottomleft",
+  bg = "white", solid = 0.8, cstar = 0, scree.da = FALSE
+)
+legend("topright", legend = pops_lev, col = cols, pch = 19, bty = "n", cex = 0.8)
+dev.off()
+
+# Percent variance explained by DA axes
+percent <- (dapc_fit$eig / sum(dapc_fit$eig)) * 100
+percent

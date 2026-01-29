@@ -1,0 +1,132 @@
+############################################################
+# Script: 01_variant_calling.txt
+#
+# Purpose:
+#   Perform read QC, alignment, and SNP + invariant site calling
+#   from paired-end short-read sequencing data.
+#
+# Workflow overview:
+#   1) Adapter trimming and quality filtering (BBDuk)
+#   2) Read mapping and BAM processing (BWA-MEM2, SAMtools, GATK)
+#   3) Variant and invariant site calling (BCFtools)
+#
+# Expected inputs:
+#   - Paired-end FASTQ files: *_R1.fastq.gz and *_R2.fastq.gz
+#   - Reference genome FASTA file
+#
+# Outputs:
+#   - Deduplicated BAM files
+#   - Per-contig BCF files
+#   - Concatenated VCF containing SNPs and invariant sites
+#
+# Notes:
+#   - File paths are defined as variables for portability.
+#   - This script mixes shell commands and assumes a UNIX environment.
+#   - GNU parallel is used for per-contig processing.
+############################################################
+
+
+##############################
+# 1. Quality filtering and adapter trimming (BBDuk)
+##############################
+
+# Loop over all forward (R1) FASTQ files
+for r1 in ${RAW_READS_DIR}/*_R1.fastq.gz; do
+
+    # Extract sample name
+    sample=$(basename "${r1}" _R1.fastq.gz)
+
+    # Run BBDuk for adapter removal and quality trimming
+    bbduk.sh \
+        in1=${RAW_READS_DIR}/${sample}_R1.fastq.gz \
+        in2=${RAW_READS_DIR}/${sample}_R2.fastq.gz \
+        out1=${CLEAN_READS_DIR}/${sample}_clean_R1.fastq.gz \
+        out2=${CLEAN_READS_DIR}/${sample}_clean_R2.fastq.gz \
+        ref=${ADAPTERS_FASTA_GZ} \
+        ktrim=r k=17 mink=8 hdist=1 \
+        tpe tbo qtrim=rl trimq=10 \
+        ordered=t threads=32 \
+        stats=${sample}_trimstats.txt
+
+done
+
+# Parameter summary:
+# - Adapters trimmed from 3' end (ktrim=r)
+# - Bases with quality < Q10 removed
+# - Paired reads trimmed consistently
+# - Read order preserved for downstream tools
+
+
+##############################
+# 2. Read mapping and BAM processing
+##############################
+
+# Index the reference genome (run once)
+bwa-mem2 index ${REFERENCE_FASTA_GZ}
+
+# Align reads, sort BAMs, and remove PCR duplicates
+for r1 in ${CLEAN_READS_DIR}/*_clean_R1.fastq.gz; do
+
+    sample=$(basename "${r1}" _clean_R1.fastq.gz)
+
+    # Alignment and sorting
+    bwa-mem2 mem -t 32 ${REFERENCE_FASTA_GZ} \
+        ${CLEAN_READS_DIR}/${sample}_clean_R1.fastq.gz \
+        ${CLEAN_READS_DIR}/${sample}_clean_R2.fastq.gz | \
+        samtools sort -@ 32 -o ${BAM_DIR}/${sample}.sorted.bam
+
+    # Remove PCR duplicates
+    gatk --java-options "-Xmx50G" MarkDuplicates \
+        I=${BAM_DIR}/${sample}.sorted.bam \
+        O=${BAM_DIR}/${sample}.dedup.bam \
+        REMOVE_DUPLICATES=true \
+        M=${sample}.duplicate_metrics.txt
+
+    # Index final BAM
+    samtools index ${BAM_DIR}/${sample}.dedup.bam
+
+    # Remove intermediate files
+    rm -f ${BAM_DIR}/${sample}.sorted.bam
+
+done
+
+
+##############################
+# 3. Variant and invariant site calling (BCFtools)
+##############################
+
+# Extract contig names from reference FASTA
+grep "^>" ${REFERENCE_FASTA} | sed 's/>//g' > genome_contigs.txt
+
+# Generate list of BAM files (ensure correct directory)
+ls ${BAM_DIR}/*.dedup.bam > all_bams.list
+
+# Run mpileup per contig in parallel
+cat genome_contigs.txt | parallel -j 24 '
+  bcftools mpileup \
+    -Ob --threads 2 \
+    -f ${REFERENCE_FASTA} \
+    -b all_bams.list \
+    -r {} \
+    -q 20 -Q 30 -d 250 \
+    -a FORMAT/DP,FORMAT/AD \
+    -o ${BCFTOOLS_WORK_DIR}/raw_mpileup_{}.bcf
+'
+
+# Call variants (including invariant sites) per contig
+cat genome_contigs.txt | parallel -j 24 --delay 0.2 --linebuffer '
+  contig={};
+  bcftools call -m -A -Oz --threads 2 \
+    -o ${BCFTOOLS_CALLS_DIR}/${contig}_raw_calls.vcf.gz \
+    ${BCFTOOLS_WORK_DIR}/raw_mpileup_${contig}.bcf &&
+  tabix -p vcf ${BCFTOOLS_CALLS_DIR}/${contig}_raw_calls.vcf.gz
+'
+
+# Concatenate per-contig VCFs into a single file
+ls ${BCFTOOLS_CALLS_DIR}/*_raw_calls.vcf.gz > vcf_list.txt
+
+bcftools concat -f vcf_list.txt -Oz --threads 8 \
+  -o ${VCF_OUT_DIR}/all_samples_raw_calls.vcf.gz
+
+# Index final VCF
+tabix -p vcf ${VCF_OUT_DIR}/all_samples_raw_calls.vcf.gz

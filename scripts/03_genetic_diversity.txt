@@ -1,0 +1,259 @@
+############################################################
+# Script: 03_genetic_diversity.txt
+#
+# Purpose:
+#   Compute and summarize genetic diversity metrics from a VCF,
+#   focusing on heterozygosity (Ho, He, uHe) using dartR.
+#
+# Sections:
+#   A) Expected heterozygosity (He) per population (dartR)
+#   B) Subsampling uHe vs. sample size (top 5 populations)
+#   C) Comparing adjusted uHe between Rural vs Urban using mixed models
+#
+# Expected inputs:
+#   - Filtered VCF for diversity analyses (e.g., DP5g1maf05Q30.recode.vcf.gz)
+#   - Population map file (tab-delimited): Ind <tab> Pop
+#   - Metadata table for Rural/Urban comparison (city + covariates)
+#
+# Outputs:
+#   - expected_heterozygosity_by_population.csv
+#   - uHe_top5_subsampling.csv
+#   - (optional) model summaries / tables for supplements
+#
+# Notes:
+#   - Run this file in an R session.
+#   - Ensure sample IDs match exactly between VCF and population files.
+############################################################
+
+
+############################################################
+# A) Expected heterozygosity (He) per population (dartR)
+############################################################
+
+suppressPackageStartupMessages({
+  library(vcfR)        # read VCFs
+  library(adegenet)    # genlight container
+  library(dartR)       # heterozygosity reporting
+})
+
+# --- Inputs (edit these) ---
+vcf_path <- "${VCF_DIVERSITY}"   # e.g. "filtered_for_diversity.vcf.gz"
+popfile  <- "${POPMAP_FILE}"     # e.g. "popmap.txt" (columns: Ind, Pop)
+
+# Read VCF
+vcf <- read.vcfR(vcf_path)
+
+# Convert to genlight and set ploidy
+gl  <- vcfR2genlight(vcf)
+ploidy(gl) <- 2
+
+# Read population map and align row order to genlight individuals
+pop.data <- read.table(popfile, sep = "\t", header = TRUE, stringsAsFactors = FALSE)
+pop.data <- pop.data[match(indNames(gl), pop.data$Ind), ]
+
+# Assign population labels to genlight object
+pop(gl) <- as.factor(pop.data$Pop)
+
+# Optional sanity checks
+# nInd(gl); nLoc(gl); nPop(gl)
+# head(indNames(gl)); head(pop.data)
+
+# Check/repair compliance with dartR expectations (if needed)
+chk <- gl.compliance.check(gl)
+
+# Use the compliant object if dartR provides it
+glx <- if (!is.null(chk$gl.compliant)) chk$gl.compliant else gl
+
+# Compute heterozygosity per population
+df_he <- gl.report.heterozygosity(glx, method = "pop", plot.out = FALSE)
+
+# Save for supplementary tables
+write.csv(df_he, file = "expected_heterozygosity_by_population.csv", row.names = FALSE)
+
+# Output table includes Ho (observed), He (expected), and uHe (unbiased expected heterozygosity)
+
+
+############################################################
+# B) Subsampling uHe vs. sample size (top 5 populations)
+############################################################
+
+suppressPackageStartupMessages({
+  library(dartR)
+  library(vcfR)
+  library(tidyverse)
+})
+
+# --- Inputs (edit these) ---
+vcf_path2   <- "${VCF_FOR_SUBSAMPLING}"   # e.g. "BL_dp3DP5g1maf05I172_GeneticGiversityLD.vcf"
+meta_path   <- "${POP_METADATA}"          # e.g. "172BLPoplonLat.txt" (must include Ind, Pop)
+
+# Settings
+set.seed(123)
+n_reps <- 100
+
+# Read VCF as genlight
+gl <- gl.read.vcf(vcf_path2)
+
+# Read population metadata
+pop_data <- read.table(meta_path, header = TRUE, stringsAsFactors = FALSE)
+
+# Harmonize IDs and keep only shared individuals
+pop_data$Ind <- gsub("\\s+", "", pop_data$Ind)
+matched_inds <- intersect(pop_data$Ind, indNames(gl))
+
+gl       <- gl.keep.ind(gl, ind.list = matched_inds)
+pop_data <- pop_data[pop_data$Ind %in% matched_inds, , drop = FALSE]
+
+# Assign populations to genlight
+pop(gl) <- pop_data$Pop[match(indNames(gl), pop_data$Ind)]
+
+# Identify the 5 largest populations by sample size
+pop_sizes <- sort(table(pop(gl)), decreasing = TRUE)
+top_pops  <- names(pop_sizes)[seq_len(min(5, length(pop_sizes)))]
+message("Top populations by size: ", paste(top_pops, collapse = ", "))
+
+# Helper: compute mean uHe across populations returned by dartR
+compute_mean_uHe <- function(glx) {
+  df <- gl.report.heterozygosity(glx, method = "pop", plot.out = FALSE)
+  mean(df$uHe, na.rm = TRUE)
+}
+
+# Subsample within one population: n = 2..N, repeated n_reps times
+subsample_pop <- function(gl_full, pop_name, n_reps = 100) {
+  gl_pop <- gl.keep.pop(gl_full, pop.list = pop_name)
+  N <- nInd(gl_pop)
+
+  if (is.na(N) || N < 2) {
+    warning(pop_name, ": fewer than 2 individuals; skipping.")
+    return(tibble(Pop = character(), SampleSize = integer(), Replicate = integer(), Hexp = double()))
+  }
+
+  sizes <- 2:N
+
+  map_dfr(
+    sizes,
+    ~{
+      n <- .x
+      reps <- map_dbl(
+        1:n_reps,
+        ~{
+          inds   <- sample(indNames(gl_pop), n, replace = FALSE)
+          gl_tmp <- gl.keep.ind(gl_pop, ind.list = inds)
+          compute_mean_uHe(gl_tmp)
+        }
+      )
+      tibble(Pop = pop_name, SampleSize = n, Replicate = seq_len(n_reps), Hexp = reps)
+    }
+  )
+}
+
+# Run subsampling for each of the top 5 populations
+results_all <- map_dfr(top_pops, ~ subsample_pop(gl, .x, n_reps = n_reps))
+
+# Save combined results (one file)
+write.csv(results_all, "uHe_top5_subsampling.csv", row.names = FALSE)
+
+# Optional: make a quick summary plot (uncomment if needed)
+# library(ggplot2)
+# summary_all <- results_all %>%
+#   group_by(Pop, SampleSize) %>%
+#   summarise(mean_uHe = mean(Hexp), sd_uHe = sd(Hexp), .groups = "drop")
+# ggplot(summary_all, aes(SampleSize, mean_uHe, color = Pop)) +
+#   geom_line() + geom_point() +
+#   geom_ribbon(aes(ymin = mean_uHe - sd_uHe, ymax = mean_uHe + sd_uHe, fill = Pop),
+#               alpha = 0.15, color = NA) +
+#   labs(x = "Sample size (n)", y = "Mean unbiased He (uHe)") +
+#   theme_minimal()
+
+
+############################################################
+# C) Compare adjusted uHe between Rural vs Urban (mixed model)
+############################################################
+
+suppressPackageStartupMessages({
+  library(nlme)
+  library(emmeans)
+})
+
+# This section assumes you have a data frame named `Dataset` in memory
+# (or loaded from file) with columns:
+#   - City (random effect grouping factor)
+#   - Ecosystemru (e.g., Rural/Urban factor)
+#   - Z.flowerrichness, Z.green1000 (z-scored covariates)
+#   - Response columns (e.g., adjuHeBP, adjuHeBT, adjuHeBL)
+
+# ---- Fit LME, obtain EMMs and the ecosystem contrast ----
+fit_lme_emm <- function(dat, resp, ecos_var = "Ecosystemru", city_var = "City",
+                        z_flower = "Z.flowerrichness", z_green = "Z.green1000") {
+
+  # Fixed effects: ecosystem + covariates
+  f_fixed  <- as.formula(sprintf("%s ~ %s + %s + %s", resp, ecos_var, z_flower, z_green))
+
+  # Random intercept: City
+  f_random <- as.formula(sprintf("~1|%s", city_var))
+
+  fit <- lme(fixed = f_fixed, random = f_random, data = dat, method = "REML")
+
+  # EMMs at covariate means (z-scored => mean ~ 0)
+  emms <- emmeans(
+    fit,
+    specs = as.formula(paste0("~ ", ecos_var)),
+    at    = setNames(list(0, 0), c(z_flower, z_green)),
+    type  = "response"
+  )
+
+  emm_tab      <- summary(emms)
+  contrast_tab <- as.data.frame(pairs(emms, adjust = "none"))
+
+  list(fit = fit, emms = emm_tab, contrast = contrast_tab)
+}
+
+# ---- Permutation test: shuffle Ecosystemru within City ----
+permute_within_city <- function(x, city) {
+  unsplit(lapply(split(x, city), sample), city)
+}
+
+perm_test_emm <- function(dat, resp, ecos_var = "Ecosystemru", city_var = "City",
+                          z_flower = "Z.flowerrichness", z_green = "Z.green1000",
+                          nperm = 1000, seed = 123) {
+
+  set.seed(seed)
+
+  obs_res <- fit_lme_emm(dat, resp, ecos_var, city_var, z_flower, z_green)
+  obs_t   <- as.numeric(obs_res$contrast$t.ratio[1])
+
+  t_perm <- rep(NA_real_, nperm)
+
+  for (i in seq_len(nperm)) {
+    dat_p <- dat
+    dat_p[[ecos_var]] <- permute_within_city(dat_p[[ecos_var]], dat_p[[city_var]])
+
+    t_perm[i] <- tryCatch({
+      perm_res <- fit_lme_emm(dat_p, resp, ecos_var, city_var, z_flower, z_green)
+      as.numeric(perm_res$contrast$t.ratio[1])
+    }, error = function(e) NA_real_)
+  }
+
+  t_perm <- t_perm[is.finite(t_perm)]
+  p_perm <- mean(abs(t_perm) >= abs(obs_t))
+
+  list(obs_t = obs_t, t_perm = t_perm, p_perm = p_perm)
+}
+
+# =========================
+# Run for each species
+# =========================
+# Replace response column names with those used in your dataset.
+
+# Example:
+# res_BP  <- fit_lme_emm(Dataset, resp = "adjuHeBP")
+# perm_BP <- perm_test_emm(Dataset, resp = "adjuHeBP")
+# res_BP$emms; res_BP$contrast; perm_BP$p_perm
+#
+# Repeat for other responses:
+# res_BT  <- fit_lme_emm(Dataset, resp = "adjuHeBT")
+# perm_BT <- perm_test_emm(Dataset, resp = "adjuHeBT")
+#
+# res_BL  <- fit_lme_emm(Dataset, resp = "adjuHeBL")
+# perm_BL <- perm_test_emm(Dataset, resp = "adjuHeBL")
+############################################################
