@@ -610,3 +610,765 @@ res_overall <- overall_convergence_from_pairwise(
 res_overall$observed_pairwise
 res_overall$observed_overall
 res_overall$p_overall
+
+
+############################################################
+# Bombus GO semantic cluster overlap analysis (Figure 6)
+# Input: combined GO file with Species, Ontology, GO.ID, Term, P.value
+############################################################
+
+# Install if needed
+# BiocManager::install(c("rrvgo", "org.Dm.eg.db", "GO.db"))
+# install.packages(c("pheatmap", "RColorBrewer", "ggplot2", "reshape2"))
+
+library(rrvgo)
+library(org.Dm.eg.db)
+library(GO.db)
+library(AnnotationDbi)
+library(pheatmap)
+library(RColorBrewer)
+library(ggplot2)
+library(reshape2)
+
+############################################################
+# 1. Read data
+############################################################
+
+df <- read.delim(
+  "GO_terms_all_species_all_ontologies_for_simplifyEnrichment.tsv",
+  header = TRUE,
+  sep = "\t",
+  stringsAsFactors = FALSE
+)
+
+# Check
+colnames(df)
+table(df$Ontology)
+table(df$Species)
+
+############################################################
+# 2. Keep only BP and only the 3 species
+############################################################
+
+bp3 <- subset(
+  df,
+  Ontology == "BP" &
+    Species %in% c("B_lapidarius", "B_terrestris", "B_pascuorum")
+)
+
+bp3$GO.ID <- as.character(bp3$GO.ID)
+bp3$Species <- factor(
+  bp3$Species,
+  levels = c("B_lapidarius", "B_terrestris", "B_pascuorum")
+)
+
+############################################################
+# 3. Check exact GO overlap
+############################################################
+
+go_sets <- split(bp3$GO.ID, bp3$Species)
+go_sets <- lapply(go_sets, unique)
+
+exact_overlap_counts <- outer(
+  names(go_sets),
+  names(go_sets),
+  Vectorize(function(a, b) length(intersect(go_sets[[a]], go_sets[[b]])))
+)
+
+exact_jaccard <- outer(
+  names(go_sets),
+  names(go_sets),
+  Vectorize(function(a, b) {
+    length(intersect(go_sets[[a]], go_sets[[b]])) /
+      length(union(go_sets[[a]], go_sets[[b]]))
+  })
+)
+
+write.table(
+  exact_overlap_counts,
+  "Bombus_exact_GO_overlap_counts.tsv",
+  sep = "\t",
+  quote = FALSE
+)
+
+write.table(
+  exact_jaccard,
+  "Bombus_exact_GO_overlap_Jaccard.tsv",
+  sep = "\t",
+  quote = FALSE
+)
+
+############################################################
+# 4. Semantic clustering with rrvgo
+############################################################
+
+all_go <- unique(bp3$GO.ID)
+
+# Equal score for clustering; here clustering is based on semantic similarity
+scores <- setNames(rep(1, length(all_go)), all_go)
+
+simMatrix <- calculateSimMatrix(
+  all_go,
+  orgdb = "org.Dm.eg.db",
+  ont = "BP",
+  method = "Rel"
+)
+
+reducedTerms <- reduceSimMatrix(
+  simMatrix,
+  scores,
+  threshold = 0.7,
+  orgdb = "org.Dm.eg.db"
+)
+
+write.table(
+  reducedTerms,
+  "Bombus_BP_rrvgo_reduced_terms.tsv",
+  sep = "\t",
+  quote = FALSE,
+  row.names = FALSE
+)
+
+############################################################
+# 5. Map GO terms to semantic clusters
+############################################################
+
+cluster_map <- reducedTerms[, c("go", "parent", "parentTerm")]
+colnames(cluster_map) <- c("GO.ID", "Cluster", "ClusterTerm")
+
+species_cluster <- merge(
+  bp3,
+  cluster_map,
+  by = "GO.ID"
+)
+
+write.table(
+  species_cluster,
+  "Bombus_GO_terms_with_semantic_clusters.tsv",
+  sep = "\t",
+  quote = FALSE,
+  row.names = FALSE
+)
+
+############################################################
+# 6. Cluster x species matrix
+############################################################
+
+tab <- table(
+  species_cluster$ClusterTerm,
+  species_cluster$Species
+)
+
+tab <- as.matrix(tab)
+
+# Remove very small clusters
+tab3 <- tab[rowSums(tab) >= 3, , drop = FALSE]
+tab5 <- tab[rowSums(tab) >= 5, , drop = FALSE]
+
+write.table(
+  tab,
+  "Bombus_semantic_cluster_by_species_counts_all.tsv",
+  sep = "\t",
+  quote = FALSE
+)
+
+write.table(
+  tab5,
+  "Bombus_semantic_cluster_by_species_counts_min5.tsv",
+  sep = "\t",
+  quote = FALSE
+)
+
+############################################################
+# 7. Plot 1: heatmap of cluster counts
+############################################################
+
+pdf("01_Bombus_GO_semantic_cluster_counts_heatmap.pdf", width = 8, height = 12)
+
+pheatmap(
+  tab5,
+  cluster_rows = TRUE,
+  cluster_cols = FALSE,
+  color = colorRampPalette(brewer.pal(9, "YlOrRd"))(100),
+  border_color = NA,
+  fontsize_row = 7,
+  fontsize_col = 12,
+  angle_col = 45,
+  main = "GO semantic cluster overlap among Bombus species"
+)
+
+dev.off()
+
+############################################################
+# 8. Plot 2: log-transformed heatmap
+############################################################
+
+pdf("02_Bombus_GO_semantic_cluster_log_counts_heatmap.pdf", width = 8, height = 12)
+
+pheatmap(
+  log1p(tab5),
+  cluster_rows = TRUE,
+  cluster_cols = FALSE,
+  color = colorRampPalette(brewer.pal(9, "YlOrRd"))(100),
+  border_color = NA,
+  fontsize_row = 7,
+  fontsize_col = 12,
+  angle_col = 45,
+  main = "GO semantic clusters, log1p(counts)"
+)
+
+dev.off()
+
+############################################################
+# 9. Plot 3: row-scaled heatmap
+############################################################
+
+pdf("03_Bombus_GO_semantic_cluster_row_scaled_heatmap.pdf", width = 8, height = 12)
+
+pheatmap(
+  tab5,
+  scale = "row",
+  cluster_rows = TRUE,
+  cluster_cols = FALSE,
+  color = colorRampPalette(rev(brewer.pal(11, "RdBu")))(100),
+  border_color = NA,
+  fontsize_row = 7,
+  fontsize_col = 12,
+  angle_col = 45,
+  main = "Relative enrichment of GO semantic clusters"
+)
+
+dev.off()
+
+############################################################
+# 10. Plot 4: percentage heatmap
+############################################################
+
+tab_percent <- sweep(tab5, 2, colSums(tab5), FUN = "/") * 100
+
+pdf("04_Bombus_GO_semantic_cluster_percentage_heatmap.pdf", width = 8, height = 12)
+
+pheatmap(
+  tab_percent,
+  cluster_rows = TRUE,
+  cluster_cols = FALSE,
+  color = colorRampPalette(brewer.pal(9, "YlGnBu"))(100),
+  border_color = NA,
+  fontsize_row = 7,
+  fontsize_col = 12,
+  angle_col = 45,
+  main = "GO semantic clusters as percentage per species"
+)
+
+dev.off()
+
+############################################################
+# 11. Plot 5: bubble plot
+############################################################
+
+tab_long <- melt(tab5)
+colnames(tab_long) <- c("Cluster", "Species", "Count")
+
+tab_long$Species <- factor(
+  tab_long$Species,
+  levels = c("B_lapidarius", "B_terrestris", "B_pascuorum")
+)
+
+pdf("05_Bombus_GO_semantic_cluster_bubble_plot.pdf", width = 9, height = 12)
+
+ggplot(tab_long, aes(x = Species, y = Cluster, size = Count, fill = Count)) +
+  geom_point(shape = 21, colour = "black", alpha = 0.85) +
+  scale_size_continuous(range = c(1, 9)) +
+  scale_fill_gradient(low = "white", high = "red") +
+  theme_bw() +
+  theme(
+    axis.text.x = element_text(angle = 45, hjust = 1, size = 11),
+    axis.text.y = element_text(size = 7),
+    panel.grid.major = element_line(colour = "grey90"),
+    panel.grid.minor = element_blank()
+  ) +
+  labs(
+    title = "GO semantic cluster overlap among Bombus species",
+    x = NULL,
+    y = "Semantic GO cluster",
+    size = "GO terms",
+    fill = "GO terms"
+  )
+
+dev.off()
+
+############################################################
+# 12. Plot 6: stacked barplot of cluster composition
+############################################################
+
+cluster_totals <- rowSums(tab5)
+top_clusters <- names(sort(cluster_totals, decreasing = TRUE))[1:min(15, length(cluster_totals))]
+
+tab_top <- tab5[top_clusters, , drop = FALSE]
+tab_top_long <- melt(tab_top)
+colnames(tab_top_long) <- c("Cluster", "Species", "Count")
+
+pdf("06_Bombus_GO_top_semantic_clusters_stacked_barplot.pdf", width = 9, height = 6)
+
+ggplot(tab_top_long, aes(x = Species, y = Count, fill = Cluster)) +
+  geom_bar(stat = "identity") +
+  theme_bw() +
+  theme(
+    axis.text.x = element_text(angle = 45, hjust = 1),
+    legend.text = element_text(size = 7),
+    legend.title = element_text(size = 9)
+  ) +
+  labs(
+    title = "Top GO semantic clusters by species",
+    x = NULL,
+    y = "Number of GO terms"
+  )
+
+dev.off()
+
+############################################################
+# 13. Plot 7: rrvgo scatterplot
+############################################################
+
+pdf("07_Bombus_BP_rrvgo_semantic_scatterplot.pdf", width = 9, height = 7)
+
+scatterPlot(
+  simMatrix,
+  reducedTerms,
+  size = "score",
+  labelSize = 3
+)
+
+dev.off()
+
+############################################################
+# 14. Plot 8: rrvgo treemap
+############################################################
+
+pdf("08_Bombus_BP_rrvgo_treemap.pdf", width = 10, height = 8)
+
+treemapPlot(
+  reducedTerms,
+  size = "score",
+  title = "Bombus BP GO semantic clusters"
+)
+
+dev.off()
+
+############################################################
+# 15. Summary tables
+############################################################
+
+cluster_summary <- aggregate(
+  GO.ID ~ ClusterTerm + Species,
+  species_cluster,
+  length
+)
+
+colnames(cluster_summary)[3] <- "N_GO_terms"
+
+write.table(
+  cluster_summary,
+  "Bombus_semantic_cluster_summary_long.tsv",
+  sep = "\t",
+  quote = FALSE,
+  row.names = FALSE
+)
+
+cluster_term_examples <- aggregate(
+  Term ~ ClusterTerm,
+  species_cluster,
+  function(x) paste(unique(x)[1:min(5, length(unique(x)))], collapse = "; ")
+)
+
+write.table(
+  cluster_term_examples,
+  "Bombus_semantic_cluster_representative_terms.tsv",
+  sep = "\t",
+  quote = FALSE,
+  row.names = FALSE
+)
+
+############################################################
+# DONE
+############################################################
+
+
+cluster_labels <- c(
+  "cell fate commitment" = "Development / differentiation",
+  "heart development" = "Development / morphogenesis",
+  "mannose metabolic process" = "Metabolism",
+  "calcium ion import" = "Ion transport",
+  "ammonium homeostasis" = "Homeostasis",
+  "synaptic transmission, dopaminergic" = "Neural signalling",
+  "regulation of postsynaptic membrane neurotransmitter receptor levels" = "Neural signalling",
+  "transforming growth factor beta receptor signaling pathway" = "TGF-beta / signalling",
+  "adenylate cyclase-modulating G protein-coupled receptor signaling pathway" = "GPCR signalling",
+  "G protein-coupled receptor internalization" = "GPCR / membrane trafficking",
+  "protein O-linked glycosylation" = "Protein modification",
+  "N-glycan processing" = "Protein glycosylation",
+  "early endosome to Golgi transport" = "Vesicle trafficking",
+  "nucleus organization" = "Cellular organisation"
+)
+
+tab_long$Cluster_simple <- cluster_labels[as.character(tab_long$Cluster)]
+tab_long$Cluster_simple[is.na(tab_long$Cluster_simple)] <- as.character(tab_long$Cluster)
+
+############################################################
+# Add simplified cluster labels
+############################################################
+
+tab_long$Cluster_simple <- cluster_labels[as.character(tab_long$Cluster)]
+tab_long$Cluster_simple[is.na(tab_long$Cluster_simple)] <- as.character(tab_long$Cluster)
+
+tab_long$Cluster_simple <- factor(
+  tab_long$Cluster_simple,
+  levels = rev(unique(tab_long$Cluster_simple))
+)
+
+############################################################
+# Bubble plot with simplified cluster labels
+############################################################
+
+pdf("Bombus_GO_cluster_bubble_plot_simplified_labels.pdf", width = 8, height = 9)
+
+ggplot(tab_long, aes(x = Species, y = Cluster_simple, size = Count, fill = Count)) +
+  geom_point(shape = 21, colour = "black", alpha = 0.85) +
+  scale_size_continuous(range = c(1, 9)) +
+  scale_fill_gradient(low = "white", high = "red") +
+  theme_bw() +
+  theme(
+    axis.text.x = element_text(angle = 45, hjust = 1, size = 11),
+    axis.text.y = element_text(size = 9),
+    panel.grid.major = element_line(colour = "grey90"),
+    panel.grid.minor = element_blank()
+  ) +
+  labs(
+    title = "GO semantic cluster overlap among Bombus species",
+    x = NULL,
+    y = "Biological theme",
+    size = "GO terms",
+    fill = "GO terms"
+  )
+
+dev.off()
+
+
+############################################################
+# Heatmap with simplified cluster labels
+############################################################
+
+tab_simple <- tab5
+rownames(tab_simple) <- cluster_labels[rownames(tab_simple)]
+rownames(tab_simple)[is.na(rownames(tab_simple))] <- rownames(tab5)[is.na(cluster_labels[rownames(tab5)])]
+
+pdf("Bombus_GO_cluster_heatmap_simplified_labels.pdf", width = 7, height = 9)
+
+pheatmap(
+  log1p(tab_simple),
+  cluster_rows = TRUE,
+  cluster_cols = FALSE,
+  color = colorRampPalette(
+    c("white", "gold", "orange", "red", "darkred")
+  )(100),
+  border_color = NA,
+  fontsize_row = 9,
+  fontsize_col = 12,
+  angle_col = 45,
+  main = "GO semantic clusters"
+)
+
+dev.off()
+
+
+############################################################
+# Further simplify labels, but not too much
+############################################################
+
+cluster_labels2 <- c(
+  
+  # Development
+  "Development / differentiation" = "Development / differentiation",
+  "Development / morphogenesis" = "Development / morphogenesis",
+  "cell fate commitment" = "Development / differentiation",
+  "heart development" = "Development / morphogenesis",
+  "sex differentiation" = "Development / differentiation",
+  "dorsal/ventral pattern formation" = "Developmental patterning",
+  "anatomical structure formation involved in morphogenesis" = "Development / morphogenesis",
+  
+  # Neural
+  "Neural signalling" = "Neural signalling",
+  "synaptic transmission, dopaminergic" = "Neural signalling",
+  "regulation of postsynaptic membrane neurotransmitter receptor levels" = "Neural signalling",
+  "regulation of neuron differentiation" = "Neural development",
+  
+  # Cell signalling
+  "TGF-beta / signalling" = "TGF-beta signalling",
+  "GPCR signalling" = "GPCR signalling",
+  "receptor guanylyl cyclase signaling pathway" = "Receptor signalling",
+  "GPCR / membrane trafficking" = "Receptor trafficking",
+  "adenylate cyclase-modulating G protein-coupled receptor signaling pathway" = "GPCR signalling",
+  
+  # Metabolism
+  "Metabolism" = "Carbohydrate metabolism",
+  "mannose metabolic process" = "Carbohydrate metabolism",
+  "phosphatidylinositol phosphate biosynthetic process" = "Lipid signalling / metabolism",
+  
+  # Transport & homeostasis
+  "Ion transport" = "Ion transport",
+  "calcium ion import" = "Ion transport",
+  "Homeostasis" = "Homeostasis",
+  "ammonium homeostasis" = "Homeostasis",
+  "Vesicle trafficking" = "Vesicle trafficking",
+  "early endosome to Golgi transport" = "Vesicle trafficking",
+  "regulation of protein localization to membrane" = "Protein trafficking",
+  
+  # Protein processing
+  "Protein modification" = "Protein modification",
+  "Protein glycosylation" = "Protein glycosylation",
+  "protein O-linked glycosylation" = "Protein glycosylation",
+  "N-glycan processing" = "Protein glycosylation",
+  
+  # Cellular organisation
+  "Cellular organisation" = "Cellular organisation",
+  "nucleus organization" = "Cellular organisation",
+  "adherens junction organization" = "Cell adhesion",
+  
+  # RNA processing
+  "nuclear-transcribed mRNA poly(A) tail shortening" = "RNA processing",
+  "nuclear−transcribed mRNA poly(A) tail shortening" = "RNA processing",
+  "enzyme-directed rRNA pseudouridine synthesis" = "RNA processing",
+  "enzyme−directed rRNA pseudouridine synthesis" = "RNA processing",
+  
+  # Muscle
+  "striated muscle contraction" = "Muscle contraction"
+)
+
+tab_long$Cluster_final <- cluster_labels2[as.character(tab_long$Cluster_simple)]
+tab_long$Cluster_final[is.na(tab_long$Cluster_final)] <- as.character(tab_long$Cluster_simple)
+
+############################################################
+# Collapse counts by final label
+############################################################
+
+library(dplyr)
+library(tidyr)
+
+tab_final <- tab_long %>%
+  group_by(Cluster_final, Species) %>%
+  summarise(Count = sum(Count), .groups = "drop") %>%
+  pivot_wider(
+    names_from = Species,
+    values_from = Count,
+    values_fill = 0
+  )
+
+tab_final_mat <- as.matrix(tab_final[, -1])
+rownames(tab_final_mat) <- tab_final$Cluster_final
+
+# Optional: remove tiny rows
+tab_final_mat <- tab_final_mat[rowSums(tab_final_mat) >= 2, , drop = FALSE]
+
+###################################
+library(treemap)
+library(dplyr)
+
+# Use exactly the same clusters as the heatmap
+treemap_df <- as.data.frame(tab_final_mat)
+treemap_df$Cluster <- rownames(tab_final_mat)
+
+treemap_df$Total <- rowSums(
+  treemap_df[, c("B_lapidarius", "B_terrestris", "B_pascuorum")]
+)
+
+treemap_df$Broad_theme <- dplyr::case_when(
+  grepl("Development", treemap_df$Cluster) ~ "Development",
+  grepl("Neural", treemap_df$Cluster) ~ "Neural",
+  grepl("GPCR|TGF|Receptor", treemap_df$Cluster) ~ "Cell signalling",
+  grepl("Carbohydrate|Lipid", treemap_df$Cluster) ~ "Metabolism",
+  grepl("Ion|Homeostasis|Vesicle|trafficking|Protein trafficking", treemap_df$Cluster) ~ "Transport / homeostasis",
+  grepl("Protein modification|Protein glycosylation", treemap_df$Cluster) ~ "Protein processing",
+  grepl("Cellular|Cell adhesion", treemap_df$Cluster) ~ "Cell organisation",
+  grepl("RNA", treemap_df$Cluster) ~ "RNA processing",
+  grepl("Muscle", treemap_df$Cluster) ~ "Muscle",
+  TRUE ~ "Other"
+)
+
+pdf("Bombus_GO_treemap_SAME_CLUSTERS_AS_HEATMAP.pdf", width = 10, height = 7)
+
+treemap(
+  treemap_df,
+  index = c("Broad_theme", "Cluster"),
+  vSize = "Total",
+  vColor = "Broad_theme",
+  type = "categorical",
+  title = "GO semantic clusters",
+  fontsize.labels = c(14, 9),
+  fontcolor.labels = c("white", "black"),
+  border.col = c("white", "grey70")
+)
+
+dev.off()
+############################################################
+# Order rows biologically
+############################################################
+
+row_order <- c(
+  "Development / differentiation",
+  "Development / morphogenesis",
+  "Development / patterning",
+  "Neural signalling",
+  "Neural development",
+  "GPCR signalling",
+  "GPCR signalling / trafficking",
+  "TGF-beta signalling",
+  "Receptor signalling",
+  "Carbohydrate metabolism",
+  "Lipid signalling / metabolism",
+  "Protein modification",
+  "Protein glycosylation",
+  "Ion transport",
+  "Homeostasis",
+  "Vesicle trafficking",
+  "Protein localisation / trafficking",
+  "Cellular organisation",
+  "Cell adhesion / organisation",
+  "RNA processing",
+  "Muscle contraction"
+)
+
+row_order <- row_order[row_order %in% rownames(tab_final_mat)]
+tab_final_mat <- tab_final_mat[row_order, , drop = FALSE]
+
+############################################################
+# Plot 1: heatmap with final labels, log counts
+############################################################
+
+library(pheatmap)
+
+pdf("Bombus_GO_cluster_heatmap_final_labels_log_counts.pdf", width = 6.5, height = 7)
+
+pheatmap(
+  log1p(tab_final_mat),
+  cluster_rows = FALSE,
+  cluster_cols = FALSE,
+  color = colorRampPalette(
+    c("white", "gold", "orange", "red", "darkred")
+  )(100),
+  border_color = "grey85",
+  fontsize_row = 9,
+  fontsize_col = 12,
+  angle_col = 45,
+  main = "GO semantic clusters"
+)
+
+dev.off()
+
+############################################################
+# Plot 2: row-scaled heatmap, emphasizes species specificity
+############################################################
+
+# remove rows with no variation before scaling
+tab_scaled <- tab_final_mat[apply(tab_final_mat, 1, sd) > 0, , drop = FALSE]
+
+pdf("Bombus_GO_cluster_heatmap_final_labels_row_scaled.pdf", width = 6.5, height = 7)
+
+pheatmap(
+  tab_scaled,
+  scale = "row",
+  cluster_rows = FALSE,
+  cluster_cols = FALSE,
+  color = colorRampPalette(
+    c("navy", "white", "firebrick")
+  )(100),
+  border_color = "grey85",
+  fontsize_row = 9,
+  fontsize_col = 12,
+  angle_col = 45,
+  main = "Relative enrichment of GO semantic clusters"
+)
+
+dev.off()
+
+############################################################
+# Plot 3: bubble plot with final labels
+############################################################
+
+tab_final_long <- tab_long %>%
+  group_by(Cluster_final, Species) %>%
+  summarise(Count = sum(Count), .groups = "drop")
+
+tab_final_long$Cluster_final <- factor(
+  tab_final_long$Cluster_final,
+  levels = rev(row_order)
+)
+
+pdf("Bombus_GO_cluster_bubble_plot_final_labels.pdf", width = 7, height = 7)
+
+ggplot(tab_final_long, aes(x = Species, y = Cluster_final, size = Count, fill = Count)) +
+  geom_point(shape = 21, colour = "black", alpha = 0.85) +
+  scale_size_continuous(range = c(1, 9)) +
+  scale_fill_gradient(low = "white", high = "red") +
+  theme_bw() +
+  theme(
+    axis.text.x = element_text(angle = 45, hjust = 1, size = 11),
+    axis.text.y = element_text(size = 9),
+    panel.grid.major = element_line(colour = "grey90"),
+    panel.grid.minor = element_blank()
+  ) +
+  labs(
+    title = "GO semantic cluster overlap among Bombus species",
+    x = NULL,
+    y = "Biological cluster",
+    size = "GO terms",
+    fill = "GO terms"
+  )
+
+dev.off()
+
+
+
+pdf("Bombus_GO_cluster_heatmap_final_labels_log_counts_WITH_DENDROGRAMC.pdf",
+    width = 7, height = 7)
+
+pheatmap(
+  log1p(tab_final_mat),
+  cluster_rows = TRUE,
+  cluster_cols = FALSE,
+  color = colorRampPalette(
+    c("white", "gold", "orange", "red", "darkred")
+  )(100),
+  border_color = "NA",
+  fontsize_row = 9,
+  fontsize_col = 12,
+  angle_col = 45,
+  main = "GO semantic clusters"
+)
+
+dev.off()
+
+
+
+tab_scaled <- tab_final_mat[apply(tab_final_mat, 1, sd) > 0, , drop = FALSE]
+
+pdf("Bombus_GO_cluster_heatmap_final_labels_row_scaled_WITH_DENDROGRAM.pdf",
+    width = 7, height = 7)
+
+pheatmap(
+  tab_scaled,
+  scale = "row",
+  cluster_rows = TRUE,
+  cluster_cols = FALSE,
+  color = colorRampPalette(
+    c("navy", "white", "firebrick")
+  )(100),
+  border_color = "grey85",
+  fontsize_row = 9,
+  fontsize_col = 12,
+  angle_col = 45,
+  treeheight_row = 35,
+  main = "Relative enrichment of GO semantic clusters"
+)
+
+dev.off()
+
