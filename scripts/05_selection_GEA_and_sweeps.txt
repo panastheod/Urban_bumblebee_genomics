@@ -2103,3 +2103,254 @@ p <- ggplot(data, aes(x = POS, y = ABSRDA1, color = color)) +
 ggsave("manhattan_plot.jpeg", p, width = 10, height = 3, dpi = 600)
 
 cat("\n✅ Plot saved: manhattan_plot.jpeg\n")
+
+# ============================================================
+# Parallelism of urban-associated SNP allele-frequency shifts
+# ============================================================
+# This script compares allele-frequency shifts between urban and
+# rural populations across replicated population pairs.
+#
+# Main outputs:
+# 1. Per-SNP eta-squared effect sizes for:
+#    - parallel urban effect: Ecosystem
+#    - pair-specific effect: Ecosystem × Pair
+# 2. Directional concordance of Urban - Rural allele-frequency shifts
+# 3. Scatterplot comparing parallel vs pair-specific effects
+# ============================================================
+
+
+# -----------------------------
+# Load packages
+# -----------------------------
+
+library(data.table)  # fast file reading
+library(dplyr)       # data manipulation
+library(tidyr)       # reshaping data
+library(ggplot2)     # plotting
+
+
+# -----------------------------
+# Read allele-frequency matrix
+# -----------------------------
+# Rows = populations
+# Columns = SNP allele frequencies
+
+frq <- fread(
+  "frq_subset.txt",
+  data.table = FALSE,
+  check.names = FALSE,
+  header = TRUE
+)
+
+
+# -----------------------------
+# Read population metadata
+# -----------------------------
+# Expected columns:
+# Pop       = population ID
+# Pair      = urban-rural pair ID
+# Ecosystem = R or U
+
+env_raw <- fread(
+  "BPpopLMMshort.txt",
+  data.table = FALSE,
+  header = FALSE,
+  fill = TRUE
+)
+
+# Keep only the first three columns
+env <- env_raw[, 1:3]
+colnames(env) <- c("Pop", "Pair", "Ecosystem")
+
+# Remove header row if it was read as data
+env <- env[env$Pop != "Pop", ]
+
+# Remove empty rows
+env <- env[!is.na(env$Pop) & env$Pop != "", ]
+
+# Check that allele-frequency and metadata files match
+stopifnot(nrow(frq) == nrow(env))
+
+
+# -----------------------------
+# Add metadata to allele frequencies
+# -----------------------------
+
+frq$Pop <- env$Pop
+frq$Pair <- env$Pair
+frq$Ecosystem <- env$Ecosystem
+
+
+# -----------------------------
+# Convert data to long format
+# -----------------------------
+# One row per population-SNP combination
+
+dat <- frq %>%
+  pivot_longer(
+    cols = -c(Pop, Pair, Ecosystem),
+    names_to = "SNP",
+    values_to = "Freq"
+  ) %>%
+  mutate(
+    Ecosystem = factor(Ecosystem, levels = c("R", "U")),
+    Pair = factor(Pair),
+    Pop = factor(Pop),
+    Freq = as.numeric(Freq)
+  )
+
+
+# ============================================================
+# Per-SNP model
+# ============================================================
+# For each SNP, fit:
+#
+# Freq ~ Ecosystem * Pair
+#
+# Interpretation:
+# Ecosystem effect:
+#   consistent urban-rural allele-frequency shift across pairs
+#
+# Pair effect:
+#   baseline differences among population pairs
+#
+# Ecosystem × Pair interaction:
+#   pair-specific urban-rural responses
+#
+# eta² is calculated as:
+#   Sum Sq term / total Sum Sq
+# ============================================================
+
+get_eta <- function(d) {
+  
+  snp_id <- unique(d$SNP)
+  
+  m <- lm(Freq ~ Ecosystem * Pair, data = d)
+  a <- anova(m)
+  
+  ss_total <- sum(a$`Sum Sq`, na.rm = TRUE)
+  
+  data.frame(
+    SNP = snp_id,
+    eta_ecosystem = a["Ecosystem", "Sum Sq"] / ss_total,
+    eta_pair = a["Pair", "Sum Sq"] / ss_total,
+    eta_interaction = a["Ecosystem:Pair", "Sum Sq"] / ss_total,
+    p_ecosystem = a["Ecosystem", "Pr(>F)"],
+    p_interaction = a["Ecosystem:Pair", "Pr(>F)"]
+  )
+}
+
+
+# Apply model independently to each SNP
+parallel_res <- bind_rows(
+  lapply(split(dat, dat$SNP), get_eta)
+)
+
+
+# -----------------------------
+# Summarise parallelism
+# -----------------------------
+# A SNP is considered more parallel when the Ecosystem effect
+# explains more variance than the Ecosystem × Pair interaction.
+
+parallel_res <- parallel_res %>%
+  mutate(
+    parallel_stronger = eta_ecosystem > eta_interaction
+  )
+
+summary_stats <- parallel_res %>%
+  summarise(
+    n_snps = n(),
+    median_eta_ecosystem = median(eta_ecosystem, na.rm = TRUE),
+    median_eta_interaction = median(eta_interaction, na.rm = TRUE),
+    prop_parallel_stronger = mean(parallel_stronger, na.rm = TRUE),
+    n_parallel_stronger = sum(parallel_stronger, na.rm = TRUE)
+  )
+
+print(summary_stats)
+
+
+# Save per-SNP and summary results
+write.csv(parallel_res, "BP_parallelism_eta_per_SNP.csv", row.names = FALSE)
+write.csv(summary_stats, "BP_parallelism_eta_summary.csv", row.names = FALSE)
+
+
+# ============================================================
+# Plot parallel vs pair-specific effects
+# ============================================================
+# Points above the 1:1 line show SNPs where the shared urban-rural
+# effect is stronger than the pair-specific interaction effect.
+# ============================================================
+
+p <- ggplot(
+  parallel_res,
+  aes(x = eta_interaction, y = eta_ecosystem)
+) +
+  geom_point(alpha = 0.45, size = 1.5) +
+  geom_abline(slope = 1, intercept = 0, linetype = "dashed") +
+  geom_smooth(method = "lm", se = FALSE, linewidth = 1) +
+  theme_classic(base_size = 14) +
+  labs(
+    x = expression("Pair-specific effect (" * eta^2 * " Ecosystem × Pair)"),
+    y = expression("Parallel urban effect (" * eta^2 * " Ecosystem)"),
+    title = "Parallelism of urban-associated SNP allele-frequency shifts"
+  )
+
+ggsave("BP_parallelism_eta_scatter.pdf", p, width = 5.5, height = 5)
+ggsave("BP_parallelism_eta_scatter.png", p, width = 5.5, height = 5, dpi = 600)
+
+
+# ============================================================
+# Directional concordance
+# ============================================================
+# For each SNP and each pair, calculate:
+#
+# delta_U_minus_R = allele frequency in urban population
+#                 - allele frequency in rural population
+#
+# Then quantify how many pairs show shifts in the same direction.
+# ============================================================
+
+wide_pair <- dat %>%
+  select(SNP, Pair, Ecosystem, Freq) %>%
+  pivot_wider(
+    names_from = Ecosystem,
+    values_from = Freq
+  ) %>%
+  mutate(
+    delta_U_minus_R = U - R
+  )
+
+
+direction_res <- wide_pair %>%
+  group_by(SNP) %>%
+  summarise(
+    n_pairs = sum(!is.na(delta_U_minus_R)),
+    n_positive = sum(delta_U_minus_R > 0, na.rm = TRUE),
+    n_negative = sum(delta_U_minus_R < 0, na.rm = TRUE),
+    max_same_direction = pmax(n_positive, n_negative),
+    prop_same_direction = max_same_direction / n_pairs,
+    mean_abs_delta = mean(abs(delta_U_minus_R), na.rm = TRUE),
+    mean_delta = mean(delta_U_minus_R, na.rm = TRUE),
+    .groups = "drop"
+  )
+
+write.csv(direction_res, "BP_directional_concordance_per_SNP.csv", row.names = FALSE)
+
+
+# -----------------------------
+# Summarise directional concordance
+# -----------------------------
+
+direction_summary <- direction_res %>%
+  summarise(
+    n_snps = n(),
+    median_prop_same_direction = median(prop_same_direction, na.rm = TRUE),
+    prop_7_or_more_pairs_same_direction = mean(max_same_direction >= 7, na.rm = TRUE),
+    prop_8_or_more_pairs_same_direction = mean(max_same_direction >= 8, na.rm = TRUE),
+    prop_9_pairs_same_direction = mean(max_same_direction == 9, na.rm = TRUE)
+  )
+
+print(direction_summary)
+
+write.csv(direction_summary, "BP_directional_concordance_summary.csv", row.names = FALSE)
