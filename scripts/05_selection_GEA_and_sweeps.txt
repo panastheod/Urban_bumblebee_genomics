@@ -2354,3 +2354,1466 @@ direction_summary <- direction_res %>%
 print(direction_summary)
 
 write.csv(direction_summary, "BP_directional_concordance_summary.csv", row.names = FALSE)
+
+
+###############################################################################
+# THREE-SPECIES ANALYSIS OF URBAN-ASSOCIATED CANDIDATE SNPs
+#
+# Species:
+#   BL = Bombus lapidarius
+#   BT = Bombus terrestris
+#   BP = Bombus pascuorum
+#
+# Same environmental dataset is used for all three species.
+#
+# For each species and each candidate SNP:
+#
+# MODEL 1:
+#   AF ~ LST_z + PM_z + NO_z + (1 | Pair)
+#
+# MODEL 2:
+#   AF ~ RoadDensity_z + PM_z + NO_z + (1 | Pair)
+#
+# LST and RoadDensity are deliberately NOT included in the same model
+# because the full model showed problematic collinearity.
+#
+# BH-FDR is calculated independently:
+#   - within species
+#   - within predictor
+#   - across candidate SNPs
+###############################################################################
+
+
+###############################################################################
+# 1. PACKAGES
+###############################################################################
+
+library(tidyverse)
+library(lme4)
+library(lmerTest)
+
+
+###############################################################################
+# 2. LOAD ENVIRONMENTAL DATA
+###############################################################################
+
+env <- read.table(
+  "PopLMMRDAshort.txt",
+  header = TRUE,
+  sep = "\t",
+  check.names = FALSE,
+  stringsAsFactors = FALSE,
+  fileEncoding = "latin1"
+)
+
+
+# Remove non-breaking spaces
+env[] <- lapply(env, function(x) {
+  
+  if (is.character(x)) {
+    
+    x <- gsub("\u00A0", "", x)
+    
+    x <- trimws(x)
+  }
+  
+  x
+})
+
+
+###############################################################################
+# 3. FORMAT ENVIRONMENTAL VARIABLES
+###############################################################################
+
+env$Pop <- factor(env$Pop)
+
+env$Pair <- factor(env$Pair)
+
+env$Ecosystem <- factor(
+  env$Ecosystem,
+  levels = c("R", "U")
+)
+
+
+env$LST <- as.numeric(env$LST)
+
+env$PM <- as.numeric(env$PM)
+
+env$NO <- as.numeric(env$NO)
+
+env$RoadDensity <- as.numeric(env$RoadDensity)
+
+
+###############################################################################
+# 4. STANDARDISE ENVIRONMENTAL VARIABLES
+###############################################################################
+
+env <- env %>%
+  dplyr::mutate(
+    
+    LST_z =
+      as.numeric(scale(LST)),
+    
+    PM_z =
+      as.numeric(scale(PM)),
+    
+    NO_z =
+      as.numeric(scale(NO)),
+    
+    RoadDensity_z =
+      as.numeric(scale(RoadDensity))
+    
+  )
+
+
+###############################################################################
+# 5. CHECK ENVIRONMENTAL DATA
+###############################################################################
+
+str(env)
+
+print(env)
+
+cat(
+  "\nNumber of populations:",
+  nrow(env),
+  "\n"
+)
+
+cat(
+  "Number of population pairs:",
+  length(unique(env$Pair)),
+  "\n"
+)
+
+
+###############################################################################
+# 6. LOAD THE THREE ALLELE-FREQUENCY MATRICES
+###############################################################################
+
+BL_frq <- read.table(
+  "BLfrq_subset.txt",
+  header = TRUE,
+  sep = "\t",
+  check.names = FALSE
+)
+
+
+BT_frq <- read.table(
+  "BTfrq_subset.txt",
+  header = TRUE,
+  sep = "\t",
+  check.names = FALSE
+)
+
+
+BP_frq <- read.table(
+  "BPfrq_subset.txt",
+  header = TRUE,
+  sep = "\t",
+  check.names = FALSE
+)
+
+
+###############################################################################
+# 7. BASIC CHECKS
+###############################################################################
+
+cat("\n============================================\n")
+cat("INPUT DATA\n")
+cat("============================================\n")
+
+cat(
+  "BL populations:",
+  nrow(BL_frq),
+  " candidate SNPs:",
+  ncol(BL_frq),
+  "\n"
+)
+
+cat(
+  "BT populations:",
+  nrow(BT_frq),
+  " candidate SNPs:",
+  ncol(BT_frq),
+  "\n"
+)
+
+cat(
+  "BP populations:",
+  nrow(BP_frq),
+  " candidate SNPs:",
+  ncol(BP_frq),
+  "\n"
+)
+
+
+# All species must contain one row per environmental population
+
+stopifnot(
+  nrow(BL_frq) == nrow(env)
+)
+
+stopifnot(
+  nrow(BT_frq) == nrow(env)
+)
+
+stopifnot(
+  nrow(BP_frq) == nrow(env)
+)
+
+
+###############################################################################
+# IMPORTANT
+#
+# The row order of ALL THREE allele-frequency matrices must correspond
+# exactly to the population order in env.
+###############################################################################
+
+cat("\nPopulation order assumed for ALL species:\n")
+
+print(env$Pop)
+
+
+###############################################################################
+# 8. STORE SPECIES MATRICES IN A LIST
+###############################################################################
+
+species_data <- list(
+  
+  BL = BL_frq,
+  
+  BT = BT_frq,
+  
+  BP = BP_frq
+  
+)
+
+
+species_names <- c(
+  
+  BL = "B. lapidarius",
+  
+  BT = "B. terrestris",
+  
+  BP = "B. pascuorum"
+  
+)
+
+
+###############################################################################
+# 9. MIXED-MODEL VIF FUNCTION
+###############################################################################
+
+vif.mer <- function(fit) {
+  
+  v <- vcov(fit)
+  
+  nam <- names(fixef(fit))
+  
+  ns <- sum(
+    1 * (
+      nam == "Intercept" |
+        nam == "(Intercept)"
+    )
+  )
+  
+  
+  if (ns > 0) {
+    
+    v <- v[-(1:ns), -(1:ns), drop = FALSE]
+    
+    nam <- nam[-(1:ns)]
+    
+  }
+  
+  
+  d <- diag(v)^0.5
+  
+  
+  v <- diag(
+    
+    solve(
+      
+      v / (d %o% d)
+      
+    )
+    
+  )
+  
+  
+  names(v) <- nam
+  
+  v
+}
+
+
+###############################################################################
+# 10. FUNCTION TO ANALYSE ONE SPECIES
+###############################################################################
+
+analyse_species <- function(frq, species_code, species_name) {
+  
+  
+  cat("\n\n############################################################\n")
+  
+  cat("ANALYSING:", species_name, "\n")
+  
+  cat("Species code:", species_code, "\n")
+  
+  cat("Candidate SNPs:", ncol(frq), "\n")
+  
+  cat("############################################################\n")
+  
+  
+  snp_names <- colnames(frq)
+  
+  
+  ###########################################################################
+  # Storage
+  ###########################################################################
+  
+  temperature_results <- vector(
+    "list",
+    length(snp_names)
+  )
+  
+  
+  road_results <- vector(
+    "list",
+    length(snp_names)
+  )
+  
+  
+  temperature_vif <- vector(
+    "list",
+    length(snp_names)
+  )
+  
+  
+  road_vif <- vector(
+    "list",
+    length(snp_names)
+  )
+  
+  
+  ###########################################################################
+  # RUN ALL SNPs
+  ###########################################################################
+  
+  for (i in seq_along(snp_names)) {
+    
+    
+    dat <- env
+    
+    
+    dat$AF <- as.numeric(
+      frq[[i]]
+    )
+    
+    
+    #########################################################################
+    # MODEL 1
+    #
+    # Temperature + pollution
+    #########################################################################
+    
+    mod_temp <- tryCatch(
+      
+      lmer(
+        
+        AF ~
+          LST_z +
+          PM_z +
+          NO_z +
+          (1 | Pair),
+        
+        data = dat,
+        
+        REML = FALSE
+        
+      ),
+      
+      error = function(e) NULL
+      
+    )
+    
+    
+    if (!is.null(mod_temp)) {
+      
+      
+      coefs <- coef(
+        summary(mod_temp)
+      )
+      
+      
+      temperature_results[[i]] <- data.frame(
+        
+        Species =
+          species_code,
+        
+        Species_name =
+          species_name,
+        
+        SNP =
+          snp_names[i],
+        
+        
+        beta_LST =
+          coefs[
+            "LST_z",
+            "Estimate"
+          ],
+        
+        SE_LST =
+          coefs[
+            "LST_z",
+            "Std. Error"
+          ],
+        
+        p_LST =
+          coefs[
+            "LST_z",
+            "Pr(>|t|)"
+          ],
+        
+        
+        beta_PM =
+          coefs[
+            "PM_z",
+            "Estimate"
+          ],
+        
+        SE_PM =
+          coefs[
+            "PM_z",
+            "Std. Error"
+          ],
+        
+        p_PM =
+          coefs[
+            "PM_z",
+            "Pr(>|t|)"
+          ],
+        
+        
+        beta_NO =
+          coefs[
+            "NO_z",
+            "Estimate"
+          ],
+        
+        SE_NO =
+          coefs[
+            "NO_z",
+            "Std. Error"
+          ],
+        
+        p_NO =
+          coefs[
+            "NO_z",
+            "Pr(>|t|)"
+          ]
+        
+      )
+      
+      
+      #######################################################################
+      # VIF: temperature model
+      #######################################################################
+      
+      vv <- tryCatch(
+        
+        vif.mer(mod_temp),
+        
+        error = function(e) NULL
+        
+      )
+      
+      
+      if (!is.null(vv)) {
+        
+        temperature_vif[[i]] <- data.frame(
+          
+          Species =
+            species_code,
+          
+          SNP =
+            snp_names[i],
+          
+          VIF_LST =
+            unname(
+              vv["LST_z"]
+            ),
+          
+          VIF_PM =
+            unname(
+              vv["PM_z"]
+            ),
+          
+          VIF_NO =
+            unname(
+              vv["NO_z"]
+            )
+          
+        )
+        
+      }
+      
+    }
+    
+    
+    #########################################################################
+    # MODEL 2
+    #
+    # Road density + pollution
+    #########################################################################
+    
+    mod_road <- tryCatch(
+      
+      lmer(
+        
+        AF ~
+          RoadDensity_z +
+          PM_z +
+          NO_z +
+          (1 | Pair),
+        
+        data = dat,
+        
+        REML = FALSE
+        
+      ),
+      
+      error = function(e) NULL
+      
+    )
+    
+    
+    if (!is.null(mod_road)) {
+      
+      
+      coefs <- coef(
+        summary(mod_road)
+      )
+      
+      
+      road_results[[i]] <- data.frame(
+        
+        Species =
+          species_code,
+        
+        Species_name =
+          species_name,
+        
+        SNP =
+          snp_names[i],
+        
+        
+        beta_RoadDensity =
+          coefs[
+            "RoadDensity_z",
+            "Estimate"
+          ],
+        
+        SE_RoadDensity =
+          coefs[
+            "RoadDensity_z",
+            "Std. Error"
+          ],
+        
+        p_RoadDensity =
+          coefs[
+            "RoadDensity_z",
+            "Pr(>|t|)"
+          ],
+        
+        
+        beta_PM =
+          coefs[
+            "PM_z",
+            "Estimate"
+          ],
+        
+        SE_PM =
+          coefs[
+            "PM_z",
+            "Std. Error"
+          ],
+        
+        p_PM =
+          coefs[
+            "PM_z",
+            "Pr(>|t|)"
+          ],
+        
+        
+        beta_NO =
+          coefs[
+            "NO_z",
+            "Estimate"
+          ],
+        
+        SE_NO =
+          coefs[
+            "NO_z",
+            "Std. Error"
+          ],
+        
+        p_NO =
+          coefs[
+            "NO_z",
+            "Pr(>|t|)"
+          ]
+        
+      )
+      
+      
+      #######################################################################
+      # VIF: road-density model
+      #######################################################################
+      
+      vv <- tryCatch(
+        
+        vif.mer(mod_road),
+        
+        error = function(e) NULL
+        
+      )
+      
+      
+      if (!is.null(vv)) {
+        
+        road_vif[[i]] <- data.frame(
+          
+          Species =
+            species_code,
+          
+          SNP =
+            snp_names[i],
+          
+          VIF_RoadDensity =
+            unname(
+              vv["RoadDensity_z"]
+            ),
+          
+          VIF_PM =
+            unname(
+              vv["PM_z"]
+            ),
+          
+          VIF_NO =
+            unname(
+              vv["NO_z"]
+            )
+          
+        )
+        
+      }
+      
+    }
+    
+  }
+  
+  
+  ###########################################################################
+  # COMBINE SNP RESULTS
+  ###########################################################################
+  
+  temperature_results <-
+    dplyr::bind_rows(
+      temperature_results
+    )
+  
+  
+  road_results <-
+    dplyr::bind_rows(
+      road_results
+    )
+  
+  
+  temperature_vif <-
+    dplyr::bind_rows(
+      temperature_vif
+    )
+  
+  
+  road_vif <-
+    dplyr::bind_rows(
+      road_vif
+    )
+  
+  
+  ###########################################################################
+  # FDR
+  #
+  # IMPORTANT:
+  # FDR correction is performed separately for each environmental
+  # predictor within THIS species.
+  ###########################################################################
+  
+  temperature_results <- temperature_results %>%
+    
+    dplyr::mutate(
+      
+      FDR_LST =
+        p.adjust(
+          p_LST,
+          method = "BH"
+        ),
+      
+      FDR_PM =
+        p.adjust(
+          p_PM,
+          method = "BH"
+        ),
+      
+      FDR_NO =
+        p.adjust(
+          p_NO,
+          method = "BH"
+        )
+      
+    )
+  
+  
+  road_results <- road_results %>%
+    
+    dplyr::mutate(
+      
+      FDR_RoadDensity =
+        p.adjust(
+          p_RoadDensity,
+          method = "BH"
+        ),
+      
+      FDR_PM =
+        p.adjust(
+          p_PM,
+          method = "BH"
+        ),
+      
+      FDR_NO =
+        p.adjust(
+          p_NO,
+          method = "BH"
+        )
+      
+    )
+  
+  
+  ###########################################################################
+  # SUMMARY
+  ###########################################################################
+  
+  summary_results <- data.frame(
+    
+    Species =
+      species_code,
+    
+    Species_name =
+      species_name,
+    
+    
+    Model = c(
+      
+      "Temperature model",
+      
+      "Temperature model",
+      
+      "Temperature model",
+      
+      "Road-density model",
+      
+      "Road-density model",
+      
+      "Road-density model"
+      
+    ),
+    
+    
+    Predictor = c(
+      
+      "LST",
+      
+      "PM",
+      
+      "NO",
+      
+      "RoadDensity",
+      
+      "PM",
+      
+      "NO"
+      
+    ),
+    
+    
+    N_tested = c(
+      
+      nrow(temperature_results),
+      
+      nrow(temperature_results),
+      
+      nrow(temperature_results),
+      
+      nrow(road_results),
+      
+      nrow(road_results),
+      
+      nrow(road_results)
+      
+    ),
+    
+    
+    N_P05 = c(
+      
+      sum(
+        temperature_results$p_LST < 0.05,
+        na.rm = TRUE
+      ),
+      
+      sum(
+        temperature_results$p_PM < 0.05,
+        na.rm = TRUE
+      ),
+      
+      sum(
+        temperature_results$p_NO < 0.05,
+        na.rm = TRUE
+      ),
+      
+      sum(
+        road_results$p_RoadDensity < 0.05,
+        na.rm = TRUE
+      ),
+      
+      sum(
+        road_results$p_PM < 0.05,
+        na.rm = TRUE
+      ),
+      
+      sum(
+        road_results$p_NO < 0.05,
+        na.rm = TRUE
+      )
+      
+    ),
+    
+    
+    N_FDR05 = c(
+      
+      sum(
+        temperature_results$FDR_LST < 0.05,
+        na.rm = TRUE
+      ),
+      
+      sum(
+        temperature_results$FDR_PM < 0.05,
+        na.rm = TRUE
+      ),
+      
+      sum(
+        temperature_results$FDR_NO < 0.05,
+        na.rm = TRUE
+      ),
+      
+      sum(
+        road_results$FDR_RoadDensity < 0.05,
+        na.rm = TRUE
+      ),
+      
+      sum(
+        road_results$FDR_PM < 0.05,
+        na.rm = TRUE
+      ),
+      
+      sum(
+        road_results$FDR_NO < 0.05,
+        na.rm = TRUE
+      )
+      
+    )
+    
+  )
+  
+  
+  ###########################################################################
+  # ADD PERCENTAGES
+  ###########################################################################
+  
+  summary_results <- summary_results %>%
+    
+    dplyr::mutate(
+      
+      Percent_P05 =
+        100 * N_P05 / N_tested,
+      
+      Percent_FDR05 =
+        100 * N_FDR05 / N_tested
+      
+    )
+  
+  
+  ###########################################################################
+  # VIF SUMMARIES
+  ###########################################################################
+  
+  temp_vif_summary <- temperature_vif %>%
+    
+    dplyr::summarise(
+      
+      Species =
+        species_code,
+      
+      Model =
+        "Temperature model",
+      
+      LST_mean =
+        mean(
+          VIF_LST,
+          na.rm = TRUE
+        ),
+      
+      LST_max =
+        max(
+          VIF_LST,
+          na.rm = TRUE
+        ),
+      
+      PM_mean =
+        mean(
+          VIF_PM,
+          na.rm = TRUE
+        ),
+      
+      PM_max =
+        max(
+          VIF_PM,
+          na.rm = TRUE
+        ),
+      
+      NO_mean =
+        mean(
+          VIF_NO,
+          na.rm = TRUE
+        ),
+      
+      NO_max =
+        max(
+          VIF_NO,
+          na.rm = TRUE
+        )
+      
+    )
+  
+  
+  road_vif_summary <- road_vif %>%
+    
+    dplyr::summarise(
+      
+      Species =
+        species_code,
+      
+      Model =
+        "Road-density model",
+      
+      RoadDensity_mean =
+        mean(
+          VIF_RoadDensity,
+          na.rm = TRUE
+        ),
+      
+      RoadDensity_max =
+        max(
+          VIF_RoadDensity,
+          na.rm = TRUE
+        ),
+      
+      PM_mean =
+        mean(
+          VIF_PM,
+          na.rm = TRUE
+        ),
+      
+      PM_max =
+        max(
+          VIF_PM,
+          na.rm = TRUE
+        ),
+      
+      NO_mean =
+        mean(
+          VIF_NO,
+          na.rm = TRUE
+        ),
+      
+      NO_max =
+        max(
+          VIF_NO,
+          na.rm = TRUE
+        )
+      
+    )
+  
+  
+  ###########################################################################
+  # LST / ROAD-DENSITY OVERLAP
+  ###########################################################################
+  
+  LST_sig <- temperature_results %>%
+    
+    dplyr::filter(
+      FDR_LST < 0.05
+    ) %>%
+    
+    dplyr::pull(
+      SNP
+    )
+  
+  
+  Road_sig <- road_results %>%
+    
+    dplyr::filter(
+      FDR_RoadDensity < 0.05
+    ) %>%
+    
+    dplyr::pull(
+      SNP
+    )
+  
+  
+  overlap_summary <- data.frame(
+    
+    Species =
+      species_code,
+    
+    Category = c(
+      
+      "LST FDR < 0.05",
+      
+      "Road density FDR < 0.05",
+      
+      "Both",
+      
+      "LST only",
+      
+      "Road density only"
+      
+    ),
+    
+    
+    N_SNPs = c(
+      
+      length(
+        LST_sig
+      ),
+      
+      length(
+        Road_sig
+      ),
+      
+      length(
+        intersect(
+          LST_sig,
+          Road_sig
+        )
+      ),
+      
+      length(
+        setdiff(
+          LST_sig,
+          Road_sig
+        )
+      ),
+      
+      length(
+        setdiff(
+          Road_sig,
+          LST_sig
+        )
+      )
+      
+    )
+    
+  )
+  
+  
+  ###########################################################################
+  # SAVE SPECIES-SPECIFIC FILES
+  ###########################################################################
+  
+  write.csv(
+    
+    temperature_results,
+    
+    paste0(
+      species_code,
+      "_candidate_SNP_TEMPERATURE_model.csv"
+    ),
+    
+    row.names = FALSE
+    
+  )
+  
+  
+  write.csv(
+    
+    road_results,
+    
+    paste0(
+      species_code,
+      "_candidate_SNP_ROADDENSITY_model.csv"
+    ),
+    
+    row.names = FALSE
+    
+  )
+  
+  
+  write.csv(
+    
+    summary_results,
+    
+    paste0(
+      species_code,
+      "_candidate_SNP_environment_SUMMARY.csv"
+    ),
+    
+    row.names = FALSE
+    
+  )
+  
+  
+  write.csv(
+    
+    temperature_vif,
+    
+    paste0(
+      species_code,
+      "_TEMPERATURE_model_VIF.csv"
+    ),
+    
+    row.names = FALSE
+    
+  )
+  
+  
+  write.csv(
+    
+    road_vif,
+    
+    paste0(
+      species_code,
+      "_ROADDENSITY_model_VIF.csv"
+    ),
+    
+    row.names = FALSE
+    
+  )
+  
+  
+  write.csv(
+    
+    overlap_summary,
+    
+    paste0(
+      species_code,
+      "_LST_RoadDensity_overlap.csv"
+    ),
+    
+    row.names = FALSE
+    
+  )
+  
+  
+  ###########################################################################
+  # RETURN EVERYTHING
+  ###########################################################################
+  
+  return(
+    
+    list(
+      
+      temperature =
+        temperature_results,
+      
+      road =
+        road_results,
+      
+      summary =
+        summary_results,
+      
+      temp_vif =
+        temperature_vif,
+      
+      road_vif =
+        road_vif,
+      
+      temp_vif_summary =
+        temp_vif_summary,
+      
+      road_vif_summary =
+        road_vif_summary,
+      
+      overlap =
+        overlap_summary
+      
+    )
+    
+  )
+  
+}
+
+
+###############################################################################
+# 11. RUN ALL THREE SPECIES
+###############################################################################
+
+BL_results <- analyse_species(
+  
+  frq =
+    species_data$BL,
+  
+  species_code =
+    "BL",
+  
+  species_name =
+    species_names["BL"]
+  
+)
+
+
+BT_results <- analyse_species(
+  
+  frq =
+    species_data$BT,
+  
+  species_code =
+    "BT",
+  
+  species_name =
+    species_names["BT"]
+  
+)
+
+
+BP_results <- analyse_species(
+  
+  frq =
+    species_data$BP,
+  
+  species_code =
+    "BP",
+  
+  species_name =
+    species_names["BP"]
+  
+)
+
+
+###############################################################################
+# 12. COMBINE ALL THREE SPECIES
+###############################################################################
+
+all_species_summary <- dplyr::bind_rows(
+  
+  BL_results$summary,
+  
+  BT_results$summary,
+  
+  BP_results$summary
+  
+)
+
+
+###############################################################################
+# 13. PRINT THREE-SPECIES SUMMARY
+###############################################################################
+
+print(
+  all_species_summary
+)
+
+
+###############################################################################
+# 14. SAVE THREE-SPECIES SUMMARY
+###############################################################################
+
+write.csv(
+  
+  all_species_summary,
+  
+  "ALL_3_SPECIES_candidate_SNP_environment_SUMMARY.csv",
+  
+  row.names = FALSE
+  
+)
+
+
+###############################################################################
+# 15. COMBINE ALL SNP-LEVEL RESULTS
+###############################################################################
+
+all_temperature_results <- dplyr::bind_rows(
+  
+  BL_results$temperature,
+  
+  BT_results$temperature,
+  
+  BP_results$temperature
+  
+)
+
+
+all_road_results <- dplyr::bind_rows(
+  
+  BL_results$road,
+  
+  BT_results$road,
+  
+  BP_results$road
+  
+)
+
+
+write.csv(
+  
+  all_temperature_results,
+  
+  "ALL_3_SPECIES_TEMPERATURE_model.csv",
+  
+  row.names = FALSE
+  
+)
+
+
+write.csv(
+  
+  all_road_results,
+  
+  "ALL_3_SPECIES_ROADDENSITY_model.csv",
+  
+  row.names = FALSE
+  
+)
+
+
+###############################################################################
+# 16. COMBINE LST / ROAD-DENSITY OVERLAP
+###############################################################################
+
+all_overlap <- dplyr::bind_rows(
+  
+  BL_results$overlap,
+  
+  BT_results$overlap,
+  
+  BP_results$overlap
+  
+)
+
+
+write.csv(
+  
+  all_overlap,
+  
+  "ALL_3_SPECIES_LST_RoadDensity_overlap.csv",
+  
+  row.names = FALSE
+  
+)
+
+
+print(
+  all_overlap
+)
+
+
+###############################################################################
+# 17. COMBINE VIF SUMMARIES
+###############################################################################
+
+all_temp_VIF <- dplyr::bind_rows(
+  
+  BL_results$temp_vif_summary,
+  
+  BT_results$temp_vif_summary,
+  
+  BP_results$temp_vif_summary
+  
+)
+
+
+all_road_VIF <- dplyr::bind_rows(
+  
+  BL_results$road_vif_summary,
+  
+  BT_results$road_vif_summary,
+  
+  BP_results$road_vif_summary
+  
+)
+
+
+write.csv(
+  
+  all_temp_VIF,
+  
+  "ALL_3_SPECIES_TEMPERATURE_VIF_SUMMARY.csv",
+  
+  row.names = FALSE
+  
+)
+
+
+write.csv(
+  
+  all_road_VIF,
+  
+  "ALL_3_SPECIES_ROADDENSITY_VIF_SUMMARY.csv",
+  
+  row.names = FALSE
+  
+)
+
+
+###############################################################################
+# FINISHED
+###############################################################################
+
+cat("\n============================================================\n")
+
+cat("ALL THREE SPECIES COMPLETE\n\n")
+
+cat("MOST IMPORTANT FILE:\n")
+cat(
+  "ALL_3_SPECIES_candidate_SNP_environment_SUMMARY.csv\n\n"
+)
+
+cat("Detailed temperature results:\n")
+cat(
+  "ALL_3_SPECIES_TEMPERATURE_model.csv\n\n"
+)
+
+cat("Detailed road-density results:\n")
+cat(
+  "ALL_3_SPECIES_ROADDENSITY_model.csv\n\n"
+)
+
+cat("LST/Road-density overlap:\n")
+cat(
+  "ALL_3_SPECIES_LST_RoadDensity_overlap.csv\n\n"
+)
+
+cat("VIF summaries:\n")
+cat(
+  "ALL_3_SPECIES_TEMPERATURE_VIF_SUMMARY.csv\n"
+)
+cat(
+  "ALL_3_SPECIES_ROADDENSITY_VIF_SUMMARY.csv\n"
+)
+
+cat("============================================================\n")
+
+
