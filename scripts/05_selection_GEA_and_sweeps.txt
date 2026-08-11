@@ -678,73 +678,73 @@ ggplot(dist_0to9, aes(x = same_minor_count, y = proportion * 100)) +
 #   in rural populations, which helps interpret whether urban signals
 #   are likely from standing variation.
 
-data_sv <- read_tsv(RURAL_STANDING_FILE)  # expects Pop, Ecosystem + SNP columns
+library(dplyr)
+library(readr)
+library(ggplot2)
 
-rural_data <- data_sv %>% filter(Ecosystem == "R")
+data <- read_tsv("rdalmmoutlierswitheco.txt")
 
-# Keep only SNP columns (remove metadata columns)
-snp_data <- rural_data %>% select(-c(Pop, Ecosystem))
+rural_data <- data %>%
+  filter(Ecosystem == "R")
 
-# Mean AF per SNP across rural pops (NA ignored)
-average_frequencies <- colMeans(snp_data, na.rm = TRUE)
+snp_data <- rural_data %>%
+  select(-c(Pop, Ecosystem))
 
-classify_allele <- function(freq) {
-  if (freq >= 0.5) "High Frequency"
-  else if (freq >= 0.1) "Intermediate Frequency"
-  else "Low Frequency"
-}
+# Mean encoded allele frequency across rural populations
+mean_freq <- colMeans(snp_data, na.rm = TRUE)
 
-snp_classification <- sapply(average_frequencies, classify_allele)
-
-classification_results <- data.frame(
-  SNP = names(average_frequencies),
-  Average_Frequency = average_frequencies,
-  Classification = snp_classification
+# Convert to rural minor allele frequency
+rural_maf <- pmin(
+  mean_freq,
+  1 - mean_freq
 )
 
-classification_counts <- table(classification_results$Classification)
-
-# Binomial test: enrichment of "Intermediate" if categories were equally likely
-total_snps <- sum(classification_counts)
-expected_prob <- 1/3
-observed_intermediate <- classification_counts["Intermediate Frequency"]
-binom_test_result <- binom.test(observed_intermediate, total_snps, expected_prob, alternative = "greater")
-
-print(classification_counts)
-print(binom_test_result)
-
-write.csv(classification_results, "snp_classification_results.csv", row.names = FALSE)
-write.csv(as.data.frame(classification_counts), "snp_classification_summary.csv", row.names = TRUE)
-
-# Optional plots
-classification_df <- as.data.frame(classification_counts)
-colnames(classification_df) <- c("Category", "Count")
-
-ggplot(classification_df, aes(x = Category, y = Count, fill = Category)) +
-  geom_bar(stat = "identity") +
-  theme_minimal() +
-  labs(title = "Rural standing-variation categories",
-       x = "Allele frequency category",
-       y = "Number of SNPs")
-
-ggplot(classification_results, aes(x = Average_Frequency)) +
-  geom_histogram(binwidth = 0.05, color = "black", alpha = 0.7) +
-  theme_minimal() +
-  labs(title = "Distribution of mean rural allele frequencies",
-       x = "Mean allele frequency across rural populations",
-       y = "Number of SNPs")
-
-classification_results$Category2 <- ifelse(
-  classification_results$Average_Frequency > 0.1 & classification_results$Average_Frequency < 0.5,
-  "Intermediate Frequency", "Other"
+plot_df <- data.frame(
+  SNP = names(rural_maf),
+  Rural_MAF = rural_maf
 )
 
-ggplot(classification_results, aes(x = Average_Frequency, fill = Category2)) +
-  geom_histogram(binwidth = 0.04, color = "black", alpha = 0.7) +
-  theme_minimal() +
-  labs(title = "Mean rural AF: intermediate vs other",
-       x = "Mean allele frequency", y = "Number of SNPs") +
-  theme(legend.title = element_blank())
+plot_df <- plot_df %>%
+  mutate(
+    Category = ifelse(
+      Rural_MAF >= 0.1,
+      "MAF ≥ 0.1",
+      "MAF < 0.1"
+    )
+  )
+
+summary_df <- plot_df %>%
+  summarise(
+    N_total = n(),
+    N_MAF_ge_01 = sum(Rural_MAF >= 0.1),
+    Percent_MAF_ge_01 = 100 * mean(Rural_MAF >= 0.1),
+    Median_MAF = median(Rural_MAF)
+  )
+
+print(summary_df)
+
+ggplot(plot_df, aes(x = Rural_MAF, fill = Category)) +
+  geom_histogram(
+    binwidth = 0.02,
+    color = "black",
+    boundary = 0
+  ) +
+  geom_vline(
+    xintercept = 0.1,
+    linetype = "dashed"
+  ) +
+  scale_x_continuous(
+    limits = c(0, 0.5),
+    breaks = seq(0, 0.5, 0.1)
+  ) +
+  labs(
+    x = "Mean minor allele frequency in rural populations",
+    y = "Number of candidate SNPs"
+  ) +
+  theme_classic() +
+  theme(
+    legend.title = element_blank()
+  )
 
 
 ############################################################
