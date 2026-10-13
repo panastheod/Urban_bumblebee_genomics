@@ -44,7 +44,7 @@ All scripts are provided as executed for the analyses; paths are either kept as-
 
 ### 1) Variant calling
 **Script:** `scripts/01_variant_calling.txt`  
-**Purpose:** Generate raw multisample variant calls from mapped reads (mpileup/calling per contig + concatenation). :contentReference[oaicite:1]{index=1}  
+**Purpose:** Generate raw multisample variant calls from mapped reads (mpileup/calling per contig + concatenation). 
 **Typical software:** `bcftools`, `samtools`, `tabix`, GNU `parallel`  
 **Outputs:** raw per-contig calls + concatenated VCF/BCF.
 
@@ -52,7 +52,7 @@ All scripts are provided as executed for the analyses; paths are either kept as-
 
 ### 2) SNP filtering and QC
 **Script:** `scripts/02_vcf_filtering.txt`  
-**Purpose:** Produce analysis-ready SNP sets for (i) diversity, (ii) structure/divergence (HWE+LD-pruned), and (iii) selection/association (relaxed missingness). :contentReference[oaicite:2]{index=2}  
+**Purpose:** Produce analysis-ready SNP sets for (i) diversity, (ii) structure/divergence (HWE+LD-pruned), and (iii) selection/association (relaxed missingness). 
 **Typical software:** `vcftools`, `plink2`
 
 Filtering steps include (examples):
@@ -77,7 +77,7 @@ Analyses include:
 
 ### 4) Population divergence and population structure
 **Script:** `scripts/04_population_divergence_and_structure.txt`  
-**Purpose:** FST (with bootstraps), IBD/Mantel tests, sNMF/LEA structure, DAPC. :contentReference[oaicite:3]{index=3}  
+**Purpose:** FST (with bootstraps), IBD/Mantel tests, sNMF/LEA structure, DAPC. 
 **Typical R packages:** `vcfR`, `adegenet`, `StAMPP`, `LEA`
 
 Outputs (examples): `pairwise_Fst.csv`, `IBD_scatter.pdf`, `DAPC_scatter.pdf`.
@@ -95,7 +95,7 @@ Outputs (examples): `pairwise_Fst.csv`, `IBD_scatter.pdf`, `DAPC_scatter.pdf`.
 - Manhattan plots and shared-region heatmaps
 - optional LD/GC-content context analyses
 
-This script intentionally mixes **shell and R blocks**; run shell blocks in bash and R blocks in R. :contentReference[oaicite:4]{index=4}
+This script intentionally mixes **shell and R blocks**; run shell blocks in bash and R blocks in R. 
 
 ---
 
@@ -104,9 +104,7 @@ This script intentionally mixes **shell and R blocks**; run shell blocks in bash
 **Purpose:**
 - build and run **SnpEff** for variant annotation
 - summarise urban-associated SNPs using a hierarchical priority scheme
-- GO enrichment using `topGO` :contentReference[oaicite:5]{index=5}
-
-> Note: ensure the SnpEff database name used in `build` matches the name used in `annotate` (the script contains a common mismatch pitfall). :contentReference[oaicite:6]{index=6}
+- GO enrichment using `topGO` 
 
 ---
 
