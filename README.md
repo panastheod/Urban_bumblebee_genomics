@@ -147,3 +147,7 @@ R:
 - Many scripts contain hard-coded paths from HPC runs; replace with your local paths or environment variables.
 - Set seeds where provided (e.g., resampling/perm tests) for reproducible results.
 - Chromosome naming consistency between VCF, FASTA, and GFF/GTF is critical.
+
+## License
+
+The analysis scripts in this repository are released under the MIT License. See the LICENSE file for details.
